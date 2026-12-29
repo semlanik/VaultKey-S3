@@ -1,4 +1,5 @@
 #include "vk_usb.h"
+#include "vk_ccid.h"
 #include "vk_ctaphid.h"
 #include "vk_hid_keyboard.h"
 #include "vk_protocol.h"
@@ -30,12 +31,15 @@ static char s_serial_str[17] = "000000000000";
  * - Interface 0 (HID Keyboard):     EP1 IN (0x81)                  -> 2nd IN FIFO
  * - Interface 1 (Vendor Bulk):      EP2 OUT (0x02), EP2 IN (0x82)  -> 3rd IN FIFO
  * - Interface 2 (FIDO2 CTAPHID):    EP3 OUT (0x03), EP3 IN (0x83)  -> 4th IN FIFO
+ * - Interface 3 (CCID smart card):  EP4 OUT (0x04), EP4 IN (0x84)  -> 5th IN FIFO
+ * All 5 IN FIFOs are now used, so CCID omits its optional interrupt IN endpoint.
  */
 enum {
     ITF_NUM_HID = 0,
     ITF_NUM_VENDOR = 1,
     ITF_NUM_FIDO2 = 2,
-    ITF_NUM_TOTAL = 3
+    ITF_NUM_CCID = 3,
+    ITF_NUM_TOTAL = 4
 };
 
 #define HID_INSTANCE_KBD    0
@@ -46,6 +50,8 @@ enum {
 #define EPNUM_VENDOR_IN     0x82
 #define EPNUM_FIDO2_OUT     0x03
 #define EPNUM_FIDO2_IN      0x83
+#define EPNUM_CCID_OUT      0x04
+#define EPNUM_CCID_IN       0x84
 
 enum {
     STRID_LANGID = 0,
@@ -55,6 +61,7 @@ enum {
     STRID_HID,
     STRID_VENDOR,
     STRID_FIDO2,
+    STRID_CCID,
 };
 
 /* Instance 0: Boot-protocol 8-byte Keyboard Report Descriptor (no Report ID prefix) */
@@ -77,7 +84,7 @@ static const tusb_desc_device_t s_device_desc = {
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor           = VK_USB_VID,
     .idProduct          = VK_USB_PID,
-    .bcdDevice          = 0x0110,
+    .bcdDevice          = 0x0120, /* Bumped with the interface set: Windows caches descriptors per revision */
     .iManufacturer      = STRID_MANUFACTURER,
     .iProduct           = STRID_PRODUCT,
     .iSerialNumber      = STRID_SERIAL,
@@ -92,10 +99,11 @@ static const char *s_string_desc[] = {
     "VaultKey HID Keyboard",        /* 4: Interface 0 */
     "VaultKey Vendor Bulk",         /* 5: Interface 1 */
     "VaultKey FIDO2 CTAP2",         /* 6: Interface 2 */
+    "VaultKey Smart Card",          /* 7: Interface 3 */
 };
 
 #define VK_VENDOR_RAW_DESC_LEN  23
-#define VK_CONFIG_TOTAL_LEN     (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + VK_VENDOR_RAW_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
+#define VK_CONFIG_TOTAL_LEN     (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + VK_VENDOR_RAW_DESC_LEN + TUD_HID_INOUT_DESC_LEN + VK_CCID_DESC_LEN)
 
 static const uint8_t s_config_desc[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, VK_CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
@@ -120,7 +128,11 @@ static const uint8_t s_config_desc[] = {
     TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_FIDO2, STRID_FIDO2, HID_ITF_PROTOCOL_NONE,
                              sizeof(s_hid_fido_report_desc), EPNUM_FIDO2_OUT, EPNUM_FIDO2_IN,
                              VK_CTAPHID_PKT_SIZE, 5),
+
+    /* Interface 3: CCID smart card (EP4 OUT + EP4 IN, 64B Bulk) */
+    VK_CCID_DESCRIPTOR(ITF_NUM_CCID, STRID_CCID, EPNUM_CCID_OUT, EPNUM_CCID_IN),
 };
+_Static_assert(sizeof(s_config_desc) == VK_CONFIG_TOTAL_LEN, "USB configuration descriptor length mismatch");
 
 /* TinyUSB HID Callbacks */
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -231,7 +243,7 @@ esp_err_t vk_usb_init(vk_usb_rx_cb_t rx_cb, vk_usb_conn_cb_t conn_cb)
 
     esp_err_t err = tinyusb_driver_install(&tusb_cfg);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "TinyUSB composite initialized (HID Kbd + Vendor Bulk + FIDO2 CTAPHID on EP3)");
+        ESP_LOGI(TAG, "TinyUSB composite initialized (HID Kbd + Vendor Bulk + FIDO2 CTAPHID on EP3 + CCID on EP4)");
     }
     return err;
 }

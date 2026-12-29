@@ -11,6 +11,8 @@ idf_component_register(
         "src/vk_fido_store.c"
         "src/vk_ctap2.c"
         "src/vk_ctaphid.c"
+        "src/vk_ccid_proto.c"
+        "src/vk_ccid.c"
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_cmd_handler.c"

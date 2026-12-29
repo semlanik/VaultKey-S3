@@ -1,5 +1,6 @@
 #include "board_config.h"
 #include "vk_ble.h"
+#include "vk_ccid.h"
 #include "vk_cmd_handler.h"
 #include "vk_crypto.h"
 #include "vk_ctaphid.h"
@@ -61,10 +62,11 @@ void app_main(void)
     ESP_ERROR_CHECK(vk_fido_store_init());
     ESP_ERROR_CHECK(vk_cmd_handler_init());
     ESP_ERROR_CHECK(vk_ctaphid_init());
+    ESP_ERROR_CHECK(vk_ccid_init());
     ESP_ERROR_CHECK(vk_usb_init(on_usb_rx, on_usb_conn));
     ESP_ERROR_CHECK(vk_ble_init(on_ble_rx, on_ble_conn));
 
-    ESP_LOGI(TAG, "VaultKey-S3 v%u.%u.%u firmware ready (HID Kbd + Vendor Bulk + FIDO2 CTAP2, lock_state=%d)",
+    ESP_LOGI(TAG, "VaultKey-S3 v%u.%u.%u firmware ready (HID Kbd + Vendor Bulk + FIDO2 CTAP2 + CCID, lock_state=%d)",
              (unsigned)VK_FW_VER_MAJOR, (unsigned)VK_FW_VER_MINOR, (unsigned)VK_FW_VER_PATCH,
              (int)vk_storage_get_lock_state());
 }

@@ -22,7 +22,7 @@ The protocol runs identically over **BLE GATT** and **USB-OTG Vendor Bulk**. Bot
   - **TX Characteristic (ESP32 → Phone):** `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (`NOTIFY`)
 
 ### 1.2 USB-OTG Composite Device (TinyUSB)
-To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FIFOs**, including EP0), the firmware exposes **4 IN endpoints total**:
+To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FIFOs**, including EP0), the firmware uses **all 5 IN endpoints** (EP0 plus the 4 below), so no further IN endpoint can be added:
 1. **Interface 0 — USB HID Keyboard (PC Auto-Type):** `1 IN` endpoint (EP1 IN, 8-byte boot keyboard report).
 2. **Interface 1 — USB Vendor Bulk (Phone Companion):** `1 IN + 1 OUT` endpoints (EP2 IN, EP2 OUT, 64-byte Full-Speed Bulk).
    - `bInterfaceClass = 0xFF` (Vendor Specific)
@@ -33,6 +33,9 @@ To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FI
    - Supports CTAPHID (`INIT`, `PING`, `CBOR`, `CANCEL`, `WINK`, `LOCK`, `ERROR`, `KEEPALIVE` with `PROCESSING=1` / `UPNEEDED=2` every 100 ms).
    - Supports CTAP2.0 Discoverable Credentials (Passkeys, `ES256` / COSE `-7`, `fmt: "none"`), `authenticatorGetInfo (0x04)`, `authenticatorClientPIN (0x06)` PIN Protocol v1 (16-byte `pinToken`, NVS retry counter, max 8), `authenticatorMakeCredential (0x01)`, `authenticatorGetAssertion (0x02)`, `authenticatorGetNextAssertion (0x08)`, and boot-window `authenticatorReset (0x07)` (10 s after `ESP_RST_POWERON` power-on + physical `BOOT` press, preserves password vault; non-power-on resets keep the per-boot consecutive PIN fail limit). Assertions fail with `CTAP2_ERR_PROCESSING` if sign counter persistence fails.
    - Private keys are stored encrypted at rest in LittleFS `/vault/passkeys.bin` using 256-bit `FIDO_KEY` (`AES-256-GCM`). `/vault/fido_meta.bin` wraps `FIDO_KEY` with `VEK` and (when `clientPin` is set) with `PBKDF2-HMAC-SHA256(LEFT(SHA-256(pin), 16), salt, 100000)` for standalone PC Passkey logins without the phone. Both discoverable (`rk: true`) and non-discoverable (`rk: false` / omitted) credentials are persisted encrypted in `/vault/passkeys.bin` with a `"discoverable"` flag so desktop security keys remain visible, manageable, and backed up (`allowList` and empty-`allowList` Passkey logins both match stored credentials for that `rp_id_hash`, emitting `0x04: user` for empty-`allowList` or discoverable assertions). Legacy 92-byte AES-256-GCM wrapped non-discoverable credential IDs remain accepted on lookup/exclude.
+4. **Interface 3 — USB CCID Smart Card:** `1 IN + 1 OUT` endpoints (`EP4 IN 0x84`, `EP4 OUT 0x04`, 64-byte Bulk, `bInterfaceClass = 0x0B`). The optional interrupt IN endpoint is omitted because no TX FIFO is left.
+   - One slot with an always-present virtual `T=1` card, short + extended APDU level exchange, `dwMaxCCIDMessageLength = 3072`.
+   - No applets are implemented yet: `SELECT` returns `6A82`, any other instruction returns `6D00`.
 
 - **USB VID / PID (Development):** VID `0x303A` (Espressif), PID `0x4005` (Custom Dev PID).
 
