@@ -1,8 +1,11 @@
 #include "vk_ccid.h"
 #include "vk_apdu.h"
 #include "vk_crypto.h"
+#include "sdkconfig.h"
+#ifdef CONFIG_VAULTKEY_PIV
 #include "vk_piv.h"
 #include "vk_piv_store.h"
+#endif
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -51,6 +54,30 @@ CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_out_pkt[VK_CCID_PKT_SIZE]
 CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_wtx[VK_CCID_PKT_SIZE];
 static vk_apdu_layer_t s_apdu;
 
+/* ---- The application on the card ---- */
+
+#ifdef CONFIG_VAULTKEY_PIV
+static void app_init(void) { vk_piv_init(vk_piv_store_ops()); }
+static void app_card_reset(void) { vk_piv_card_reset(); }
+static void app_end_session(void) { vk_piv_store_lock(); }
+static void app_cancel_touch(bool cancel) { vk_piv_store_set_touch_cancel(cancel); }
+#define app_handle  vk_piv_handle
+#define APP_NAME    "PIV"
+#else
+static void app_init(void) { }
+static void app_card_reset(void) { }
+static void app_end_session(void) { }
+static void app_cancel_touch(bool cancel) { (void)cancel; }
+static uint16_t app_handle(const vk_apdu_t *cmd, uint8_t *rsp, size_t cap, size_t *rsp_len)
+{
+    (void)rsp;
+    (void)cap;
+    *rsp_len = 0;
+    return cmd->ins == 0xA4 ? 0x6A82 : 0x6D00;      /* SELECT: application not found. Others: not supported */
+}
+#define APP_NAME    "no applications"
+#endif
+
 static size_t card_apdu(const uint8_t *apdu, size_t len, uint8_t *rsp, size_t rsp_cap)
 {
     return vk_apdu_layer_process(&s_apdu, apdu, len, rsp, rsp_cap);
@@ -59,7 +86,7 @@ static size_t card_apdu(const uint8_t *apdu, size_t len, uint8_t *rsp, size_t rs
 static void card_reset(void)
 {
     vk_apdu_layer_reset(&s_apdu);
-    vk_piv_card_reset();
+    app_card_reset();
 }
 
 static void arm_out(void)
@@ -184,7 +211,7 @@ static void ccid_reset(uint8_t rhport)
     s_open = false;
     s_generation++;
     vk_ccid_in_next(&s_in, CCID_IN_EV_RESET);   /* Time extension ticks do nothing from here on */
-    vk_piv_store_lock();    /* Also ends a BOOT wait of the command in progress */
+    app_end_session();      /* Also ends a BOOT wait of the command in progress */
     if (s_state != CCID_PROCESSING) {   /* Otherwise on_processed() cleans up when it notices the new generation */
         s_state = CCID_RECEIVING;
         vk_ccid_proto_bus_reset(&s_proto);
@@ -220,7 +247,7 @@ static bool ccid_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_req
         return false; /* Stall: we advertise no clock or data-rate tables */
     }
     /* The matching PC_to_RDR_Abort is answered once the current command has finished; do not wait for BOOT until then */
-    vk_piv_store_set_touch_cancel(true);
+    app_cancel_touch(true);
     return (stage == CONTROL_STAGE_SETUP) ? tud_control_status(rhport, req) : true;
 }
 
@@ -234,7 +261,7 @@ static bool ccid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, 
         bool ready = result == XFER_RESULT_SUCCESS && vk_ccid_proto_feed(&s_proto, s_out_pkt, len);
         vk_crypto_zeroize(s_out_pkt, sizeof(s_out_pkt));
         if (ready) {
-            vk_piv_store_set_touch_cancel(false);   /* Same task as reset and ABORT, so neither can be lost here */
+            app_cancel_touch(false);    /* Same task as reset and ABORT, so neither can be lost here */
             s_in = (vk_ccid_in_t){ .processing = true };
             s_cmd_generation = s_generation;
             s_cmd_is_apdu = s_proto.rx[0] == PC_XFR_BLOCK;
@@ -288,8 +315,8 @@ usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count)
 esp_err_t vk_ccid_init(void)
 {
     const esp_timer_create_args_t timer = { .callback = wtx_timer_cb, .name = "ccid_wtx" };
-    vk_apdu_layer_init(&s_apdu, vk_piv_handle);
-    vk_piv_init(vk_piv_store_ops());
+    vk_apdu_layer_init(&s_apdu, app_handle);
+    app_init();
     vk_ccid_proto_init(&s_proto, card_apdu, card_reset);
     if (esp_timer_create(&timer, &s_wtx_timer) != ESP_OK) {
         return ESP_ERR_NO_MEM;
@@ -298,6 +325,6 @@ esp_err_t vk_ccid_init(void)
     if (xTaskCreate(vk_ccid_task, "vk_ccid", CCID_STACK, NULL, 4, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, PIV)");
+    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, " APP_NAME ")");
     return ESP_OK;
 }

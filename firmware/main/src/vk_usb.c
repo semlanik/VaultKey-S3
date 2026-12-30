@@ -1,9 +1,11 @@
 #include "vk_usb.h"
-#include "vk_ccid.h"
 #include "vk_ctaphid.h"
 #include "vk_hid_keyboard.h"
 #include "vk_protocol.h"
 #include "board_config.h"
+#ifdef CONFIG_VAULTKEY_CCID
+#include "vk_ccid.h"
+#endif
 
 #include "class/hid/hid_device.h"
 #include "class/vendor/vendor_device.h"
@@ -33,13 +35,16 @@ static char s_serial_str[17] = "000000000000";
  * - Interface 2 (FIDO2 CTAPHID):    EP3 OUT (0x03), EP3 IN (0x83)  -> 4th IN FIFO
  * - Interface 3 (CCID smart card):  EP4 OUT (0x04), EP4 IN (0x84)  -> 5th IN FIFO
  * All 5 IN FIFOs are now used, so CCID omits its optional interrupt IN endpoint.
+ * Interface 3 exists only with CONFIG_VAULTKEY_CCID.
  */
 enum {
     ITF_NUM_HID = 0,
     ITF_NUM_VENDOR = 1,
     ITF_NUM_FIDO2 = 2,
-    ITF_NUM_CCID = 3,
-    ITF_NUM_TOTAL = 4
+#ifdef CONFIG_VAULTKEY_CCID
+    ITF_NUM_CCID,
+#endif
+    ITF_NUM_TOTAL
 };
 
 #define HID_INSTANCE_KBD    0
@@ -74,6 +79,13 @@ static const uint8_t s_hid_fido_report_desc[] = {
     TUD_HID_REPORT_DESC_FIDO_U2F(VK_CTAPHID_PKT_SIZE)
 };
 
+/* One revision per interface set: Windows caches descriptors per revision */
+#ifdef CONFIG_VAULTKEY_CCID
+#define VK_USB_BCD_DEVICE       0x0120
+#else
+#define VK_USB_BCD_DEVICE       0x0110
+#endif
+
 static const tusb_desc_device_t s_device_desc = {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
@@ -84,7 +96,7 @@ static const tusb_desc_device_t s_device_desc = {
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor           = VK_USB_VID,
     .idProduct          = VK_USB_PID,
-    .bcdDevice          = 0x0120, /* Bumped with the interface set: Windows caches descriptors per revision */
+    .bcdDevice          = VK_USB_BCD_DEVICE,
     .iManufacturer      = STRID_MANUFACTURER,
     .iProduct           = STRID_PRODUCT,
     .iSerialNumber      = STRID_SERIAL,
@@ -99,11 +111,18 @@ static const char *s_string_desc[] = {
     "VaultKey HID Keyboard",        /* 4: Interface 0 */
     "VaultKey Vendor Bulk",         /* 5: Interface 1 */
     "VaultKey FIDO2 CTAP2",         /* 6: Interface 2 */
+#ifdef CONFIG_VAULTKEY_CCID
     "VaultKey Smart Card",          /* 7: Interface 3 */
+#endif
 };
 
 #define VK_VENDOR_RAW_DESC_LEN  23
-#define VK_CONFIG_TOTAL_LEN     (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + VK_VENDOR_RAW_DESC_LEN + TUD_HID_INOUT_DESC_LEN + VK_CCID_DESC_LEN)
+#ifdef CONFIG_VAULTKEY_CCID
+#define VK_CCID_LEN             VK_CCID_DESC_LEN
+#else
+#define VK_CCID_LEN             0
+#endif
+#define VK_CONFIG_TOTAL_LEN     (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + VK_VENDOR_RAW_DESC_LEN + TUD_HID_INOUT_DESC_LEN + VK_CCID_LEN)
 
 static const uint8_t s_config_desc[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, VK_CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
@@ -129,8 +148,10 @@ static const uint8_t s_config_desc[] = {
                              sizeof(s_hid_fido_report_desc), EPNUM_FIDO2_OUT, EPNUM_FIDO2_IN,
                              VK_CTAPHID_PKT_SIZE, 5),
 
+#ifdef CONFIG_VAULTKEY_CCID
     /* Interface 3: CCID smart card (EP4 OUT + EP4 IN, 64B Bulk) */
     VK_CCID_DESCRIPTOR(ITF_NUM_CCID, STRID_CCID, EPNUM_CCID_OUT, EPNUM_CCID_IN),
+#endif
 };
 _Static_assert(sizeof(s_config_desc) == VK_CONFIG_TOTAL_LEN, "USB configuration descriptor length mismatch");
 
@@ -243,7 +264,7 @@ esp_err_t vk_usb_init(vk_usb_rx_cb_t rx_cb, vk_usb_conn_cb_t conn_cb)
 
     esp_err_t err = tinyusb_driver_install(&tusb_cfg);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "TinyUSB composite initialized (HID Kbd + Vendor Bulk + FIDO2 CTAPHID on EP3 + CCID on EP4)");
+        ESP_LOGI(TAG, "TinyUSB composite initialized (%d interfaces)", ITF_NUM_TOTAL);
     }
     return err;
 }

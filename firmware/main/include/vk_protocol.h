@@ -110,6 +110,7 @@ typedef enum {
 } vk_status_t;
 
 /* Features in RSP_HELLO: one bit for each optional part this firmware was built with. Never reuse a bit. */
+#define VK_FEATURE_PIV                  (1u << 0)
 
 /* Backup chunk size advertised in CMD_EXPORT_BEGIN */
 #define VK_BACKUP_CHUNK_SIZE            1024

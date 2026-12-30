@@ -1,3 +1,26 @@
+set(ccid_srcs)
+if(CONFIG_VAULTKEY_CCID)
+    set(ccid_srcs
+        "src/vk_ccid_proto.c"
+        "src/vk_ccid.c"
+        "src/vk_apdu.c"
+    )
+endif()
+
+set(piv_srcs)
+if(CONFIG_VAULTKEY_PIV)
+    set(piv_srcs
+        "src/vk_piv.c"
+        "src/vk_piv_objects.c"
+        "src/vk_piv_util.c"
+        "src/vk_piv_store.c"
+        "src/vk_piv_store_keys.c"
+        "src/vk_piv_store_job.c"
+        "src/vk_crypto_piv.c"
+        "src/vk_cmd_piv.c"
+    )
+endif()
+
 idf_component_register(
     SRCS
         "app_main.c"
@@ -11,20 +34,11 @@ idf_component_register(
         "src/vk_fido_store.c"
         "src/vk_ctap2.c"
         "src/vk_ctaphid.c"
-        "src/vk_ccid_proto.c"
-        "src/vk_ccid.c"
-        "src/vk_apdu.c"
-        "src/vk_piv.c"
-        "src/vk_piv_objects.c"
-        "src/vk_piv_util.c"
-        "src/vk_piv_store.c"
-        "src/vk_piv_store_keys.c"
-        "src/vk_piv_store_job.c"
-        "src/vk_crypto_piv.c"
-        "src/vk_cmd_piv.c"
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_cmd_handler.c"
+        ${ccid_srcs}
+        ${piv_srcs}
     INCLUDE_DIRS
         "."
         "include"

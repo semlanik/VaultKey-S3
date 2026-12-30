@@ -1,6 +1,5 @@
 #include "vk_cmd_handler.h"
 #include "vk_ble.h"
-#include "vk_cmd_piv.h"
 #include "vk_crypto.h"
 #include "vk_ctap2.h"
 #include "vk_fido_store.h"
@@ -11,6 +10,9 @@
 #include "vk_ux.h"
 #include "vk_x25519.h"
 #include "board_config.h"
+#ifdef CONFIG_VAULTKEY_PIV
+#include "vk_cmd_piv.h"
+#endif
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -205,6 +207,9 @@ static void vk_send_cjson_rsp(vk_transport_id_t transport, bool encrypted,
 static uint32_t vk_built_features(void)
 {
     uint32_t bits = 0;
+#ifdef CONFIG_VAULTKEY_PIV
+    bits |= VK_FEATURE_PIV;
+#endif
     return bits;
 }
 
@@ -304,6 +309,7 @@ static bool vk_opcode_works_locked(uint8_t opcode)
     }
 }
 
+#ifdef CONFIG_VAULTKEY_PIV
 static uint32_t s_piv_conn_gen;     /* Connection that sent the PIV command being handled (vk_cmd task only) */
 
 static bool vk_piv_presence(vk_transport_id_t transport)
@@ -312,6 +318,7 @@ static bool vk_piv_presence(vk_transport_id_t transport)
     vk_refresh_led();
     return touched && vk_storage_is_unlocked_for(transport);    /* The vault may have been locked meanwhile */
 }
+#endif
 
 static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
                                 const uint8_t *inner, size_t inner_len)
@@ -1098,6 +1105,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         break;
     }
 
+#ifdef CONFIG_VAULTKEY_PIV
     case VK_CMD_PIV_GET_STATUS:
     case VK_CMD_PIV_SET_PIN:
     case VK_CMD_PIV_GENERATE_KEY:
@@ -1113,6 +1121,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         cJSON_Delete(rsp);
         break;
     }
+#endif
 
     default:
         ESP_LOGW(TAG, "Unknown opcode 0x%02x", opcode);

@@ -1,0 +1,4 @@
+# Adds the PIV smart card: the USB smart card reader (CCID) and the PIV application
+# Applied on top of sdkconfig.defaults and, if any, a board file (see firmware/README.md)
+CONFIG_VAULTKEY_CCID=y
+CONFIG_VAULTKEY_PIV=y

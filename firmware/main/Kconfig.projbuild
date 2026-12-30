@@ -70,8 +70,26 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Prefix used for BLE GAP/advertising name (e.g. VaultKey-XXXX).
 
+    config VAULTKEY_CCID
+        bool "USB smart card reader (CCID)"
+        default n
+        help
+            Shows the dongle to computers as a smart card reader with an inserted card.
+            When disabled, the USB interface and everything that needs it are left out.
+
+    config VAULTKEY_PIV
+        bool "PIV smart card application"
+        depends on VAULTKEY_CCID
+        default n
+        help
+            The PIV card behind the reader, and the commands the app uses to manage it.
+            When disabled, the reader stays but its card has no applications. PIV keys
+            already on the dongle stay in flash, encrypted, and work again with firmware
+            that has this option enabled.
+
     config VAULTKEY_PIV_RSA_BENCH
         bool "Time RSA-2048 key generation at boot (development only)"
+        depends on VAULTKEY_PIV
         default n
         help
             Generates five RSA-2048 keys at boot, logs each time and the stack

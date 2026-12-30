@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "psa/crypto.h"
+#include "sdkconfig.h"
 #include "soc/soc_caps.h"
 #include <string.h>
 
@@ -36,7 +37,9 @@ esp_err_t vk_crypto_init(void)
     }
     s_psa_initialized = true;
     esp_err_t err = vk_crypto_pbkdf2_self_test();
+#ifdef CONFIG_VAULTKEY_PIV
     vk_crypto_piv_self_test();      /* A failure disables PIV only */
+#endif
     return err;
 }
 
