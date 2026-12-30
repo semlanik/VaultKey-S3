@@ -9,6 +9,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.fragment.app.FragmentActivity
 import com.vaultkey.s3.transport.UsbOtgTransport.Companion.getUsbDeviceCompat
+import com.vaultkey.s3.ui.PivViewModel
 import com.vaultkey.s3.ui.VaultKeyApp
 import com.vaultkey.s3.ui.VaultViewModel
 
@@ -19,6 +20,7 @@ import com.vaultkey.s3.ui.VaultViewModel
 class MainActivity : FragmentActivity() {
 
     private val viewModel: VaultViewModel by viewModels()
+    private val pivViewModel: PivViewModel by viewModels { PivViewModel.Factory }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,6 +38,7 @@ class MainActivity : FragmentActivity() {
         setContent {
             VaultKeyApp(
                 viewModel = viewModel,
+                pivViewModel = pivViewModel,
                 hostActivity = this
             )
         }

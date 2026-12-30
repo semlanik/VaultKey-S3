@@ -45,7 +45,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -64,9 +68,13 @@ import com.vaultkey.s3.ui.components.ChangeMasterPasswordSheet
 import com.vaultkey.s3.ui.components.ClipboardClearBanner
 import com.vaultkey.s3.ui.components.ConnectionStatusBadge
 import com.vaultkey.s3.ui.components.FidoPinSheet
+import com.vaultkey.s3.ui.components.PivPinSheetMode
+import com.vaultkey.s3.ui.components.SmartCardApp
 import com.vaultkey.s3.ui.screens.ConnectScreen
 import com.vaultkey.s3.ui.screens.EntryEditorSheet
 import com.vaultkey.s3.ui.screens.PasskeysScreen
+import com.vaultkey.s3.ui.screens.PivInVault
+import com.vaultkey.s3.ui.screens.PivScreen
 import com.vaultkey.s3.ui.screens.SettingsBackupScreen
 import com.vaultkey.s3.ui.screens.UnlockScreen
 import com.vaultkey.s3.ui.screens.VaultScreen
@@ -78,6 +86,7 @@ import java.util.Locale
 @Composable
 fun VaultKeyApp(
     viewModel: VaultViewModel,
+    pivViewModel: PivViewModel,
     hostActivity: FragmentActivity
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -89,6 +98,16 @@ fun VaultKeyApp(
         ThemeMode.DARK -> true
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+
+    val pivState by pivViewModel.uiState.collectAsStateWithLifecycle()
+    var openSmartCardApp by rememberSaveable { mutableStateOf<SmartCardApp?>(null) }
+
+    LaunchedEffect(session.isUnlocked, session.pivSupported, pivState.export == null) {
+        if (!session.isUnlocked || !session.pivSupported) {
+            pivViewModel.onSessionEnded()
+            if (pivState.export == null) openSmartCardApp = null
+        }
     }
 
     val context = LocalContext.current
@@ -359,6 +378,19 @@ fun VaultKeyApp(
 
                             AppTab.VAULT -> {
                                 when {
+                                    // An export stays here while locked: the open file picker returns its result to it
+                                    openSmartCardApp == SmartCardApp.PIV && (session.isUnlocked || pivState.export != null) -> {
+                                        PivScreen(
+                                            viewModel = pivViewModel,
+                                            onBack = { openSmartCardApp = null },
+                                            onGoToConnect = { viewModel.selectTab(AppTab.CONNECT) },
+                                            onGoToVaultUnlock = { openSmartCardApp = null },
+                                            onPickerOpened = { viewModel.markLaunchingSystemPicker() },
+                                            onPickerClosed = { viewModel.clearSystemPickerFlag() },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+
                                     !session.isConnected -> {
                                         ConnectScreen(
                                             session = session,
@@ -401,6 +433,13 @@ fun VaultKeyApp(
                                     }
 
                                     else -> {
+                                        val openApp = { app: SmartCardApp ->
+                                            openSmartCardApp = app
+                                            when (app) {
+                                                SmartCardApp.PIV -> pivViewModel.refresh()
+                                            }
+                                        }
+                                        PivInVault(pivViewModel)
                                         VaultScreen(
                                             session = session,
                                             searchQuery = uiState.searchQuery,
@@ -438,6 +477,17 @@ fun VaultKeyApp(
                                             onBulkDeleteConfirm = { viewModel.bulkDeleteSelected() },
                                             onCloseDetail = { viewModel.closeEntryDetail() },
                                             onAddEntryClick = { viewModel.openAddEntryEditor() },
+                                            onAddSmartCardApp = { app ->
+                                                if (app.isSetUp(session) == false) {
+                                                    when (app) {
+                                                        SmartCardApp.PIV ->
+                                                            pivViewModel.openSheet(PivSheet.Pin(PivPinSheetMode.SETUP))
+                                                    }
+                                                } else {
+                                                    openApp(app)
+                                                }
+                                            },
+                                            onOpenSmartCardApp = openApp,
                                             onEditEntryClick = { viewModel.openEditEntryEditor(it) },
                                             onDeleteEntry = { viewModel.deleteEntry(it) },
                                             onCopyEntryPassword = { viewModel.copyEntryPassword(it) },

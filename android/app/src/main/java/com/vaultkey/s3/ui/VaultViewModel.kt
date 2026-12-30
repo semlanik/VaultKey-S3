@@ -47,6 +47,30 @@ import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import javax.crypto.Cipher
 
+internal fun formatProtocolError(error: Throwable): String {
+    return when (error) {
+        is SessionDesyncException -> {
+            error.message ?: "Session encryption lost sync. Please reconnect to your dongle."
+        }
+        is DongleProtocolException -> {
+            when (error.statusCode) {
+                StatusCode.ERR_BAD_PASSWORD -> {
+                    if (error.retryAfterSec > 0) {
+                        "Incorrect master password. Hardware rate limit active (${error.retryAfterSec}s)."
+                    } else {
+                        "Incorrect master password."
+                    }
+                }
+                StatusCode.ERR_RATE_LIMITED -> {
+                    "Hardware brute-force lockout active. Retry in ${error.retryAfterSec}s."
+                }
+                else -> error.message ?: error.statusCode.defaultMessage
+            }
+        }
+        else -> error.message ?: "Unexpected communication error"
+    }
+}
+
 enum class AppTab(val label: String) {
     CONNECT("Dongle"),
     VAULT("Vault"),
@@ -1528,30 +1552,6 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             _uiState.update { it.copy(isBusy = false) }
-        }
-    }
-
-    private fun formatProtocolError(error: Throwable): String {
-        return when (error) {
-            is SessionDesyncException -> {
-                error.message ?: "Session encryption lost sync. Please reconnect to your dongle."
-            }
-            is DongleProtocolException -> {
-                when (error.statusCode) {
-                    StatusCode.ERR_BAD_PASSWORD -> {
-                        if (error.retryAfterSec > 0) {
-                            "Incorrect master password. Hardware rate limit active (${error.retryAfterSec}s)."
-                        } else {
-                            "Incorrect master password."
-                        }
-                    }
-                    StatusCode.ERR_RATE_LIMITED -> {
-                        "Hardware brute-force lockout active. Retry in ${error.retryAfterSec}s."
-                    }
-                    else -> error.message ?: error.statusCode.defaultMessage
-                }
-            }
-            else -> error.message ?: "Unexpected communication error"
         }
     }
 

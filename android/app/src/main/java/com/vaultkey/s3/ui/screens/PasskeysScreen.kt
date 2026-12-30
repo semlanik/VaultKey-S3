@@ -680,7 +680,7 @@ fun PasskeysScreen(
 }
 
 @Composable
-private fun MetricTile(
+internal fun MetricTile(
     label: String,
     value: String,
     modifier: Modifier = Modifier
@@ -738,7 +738,7 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
-private fun PasskeysEmptyCard(
+internal fun PasskeysEmptyCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String,

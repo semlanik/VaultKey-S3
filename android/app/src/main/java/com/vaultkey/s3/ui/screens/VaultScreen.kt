@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CreditCard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
@@ -69,9 +71,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,7 +98,10 @@ import com.vaultkey.s3.protocol.AutoTypeMode
 import com.vaultkey.s3.protocol.TotpResponse
 import com.vaultkey.s3.protocol.VaultEntryDetail
 import com.vaultkey.s3.protocol.VaultEntrySummary
+import com.vaultkey.s3.ui.components.AddToDongleSheet
 import com.vaultkey.s3.ui.components.BootTouchPromptBanner
+import com.vaultkey.s3.ui.components.SmartCardApp
+import com.vaultkey.s3.ui.components.SmartCardAppCard
 import com.vaultkey.s3.ui.components.TotpCountdownRing
 import com.vaultkey.s3.ui.components.VaultLoadingSkeleton
 
@@ -134,6 +142,8 @@ fun VaultScreen(
     onBulkDeleteConfirm: () -> Unit,
     onCloseDetail: () -> Unit,
     onAddEntryClick: () -> Unit,
+    onAddSmartCardApp: (SmartCardApp) -> Unit,
+    onOpenSmartCardApp: (SmartCardApp) -> Unit,
     onEditEntryClick: (VaultEntryDetail) -> Unit,
     onDeleteEntry: (Int) -> Unit,
     onCopyEntryPassword: (VaultEntrySummary) -> Unit,
@@ -154,11 +164,29 @@ fun VaultScreen(
             .distinctBy { it.lowercase() }
     }
 
+    val offeredApps = SmartCardApp.entries.filter { it.isOffered(session) }
+    val (activeApps, addableApps) = offeredApps.partition { it.isSetUp(session) == true }
+    var addSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var smartCardFilter by rememberSaveable { mutableStateOf(false) }
+    // Its chip is gone when the last application was erased
+    LaunchedEffect(activeApps.isEmpty()) {
+        if (activeApps.isEmpty()) smartCardFilter = false
+    }
+    // Only logins can be selected
+    val listedApps = if (isSelectionMode) emptyList() else activeApps
+    val filterSmartCard = smartCardFilter && listedApps.isNotEmpty()
+    // They have no tags
+    val visibleApps = listedApps.filter {
+        (filterSmartCard || (!filterOnly2fa && selectedTagFilter == null)) &&
+            it.matches(searchQuery.trim())
+    }
+
     val filteredEntries = remember(
         session.entries,
         searchQuery,
         filterOnly2fa,
-        selectedTagFilter
+        selectedTagFilter,
+        filterSmartCard
     ) {
         val q = searchQuery.trim().lowercase()
         val matched = session.entries.filter { entry ->
@@ -171,7 +199,7 @@ fun VaultScreen(
                 entry.domain.lowercase().contains(q) ||
                 entry.pkg.lowercase().contains(q) ||
                 entry.tag.lowercase().contains(q)
-            matches2fa && matchesTag && matchesQuery
+            !filterSmartCard && matches2fa && matchesTag && matchesQuery
         }
         VaultOrganization.sortEntriesEncrypted(matched)
     }
@@ -283,14 +311,15 @@ fun VaultScreen(
             ) {
                 item {
                     FilterChip(
-                        selected = !filterOnly2fa && selectedTagFilter == null,
+                        selected = !filterOnly2fa && selectedTagFilter == null && !filterSmartCard,
                         onClick = {
+                            smartCardFilter = false
                             if (filterOnly2fa) onToggle2faFilter()
                             if (selectedTagFilter != null) onTagFilterSelect(null)
                         },
                         label = {
                             Text(
-                                text = "All (${session.entries.size})",
+                                text = "All (${session.entries.size + listedApps.size})",
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
@@ -302,7 +331,10 @@ fun VaultScreen(
                 item {
                     FilterChip(
                         selected = filterOnly2fa,
-                        onClick = onToggle2faFilter,
+                        onClick = {
+                            smartCardFilter = false
+                            onToggle2faFilter()
+                        },
                         label = {
                             Text(
                                 text = "2FA (${session.entries.count { it.hasTotp }})",
@@ -317,13 +349,33 @@ fun VaultScreen(
                         modifier = Modifier.testTag("filter_2fa_chip")
                     )
                 }
+                if (listedApps.isNotEmpty()) {
+                    item {
+                        FilterChip(
+                            selected = filterSmartCard,
+                            onClick = {
+                                if (filterOnly2fa) onToggle2faFilter()
+                                if (selectedTagFilter != null) onTagFilterSelect(null)
+                                smartCardFilter = !filterSmartCard
+                            },
+                            label = { Text("Smart card (${listedApps.size})", maxLines = 1, softWrap = false) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.CreditCard, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("filter_smart_card_chip")
+                        )
+                    }
+                }
                 items(activeTags, key = { it.lowercase() }) { tagName ->
                     val count = session.entries.count {
                         it.tag.equals(tagName, ignoreCase = true)
                     }
                     FilterChip(
                         selected = selectedTagFilter?.equals(tagName, ignoreCase = true) == true,
-                        onClick = { onTagFilterSelect(tagName) },
+                        onClick = {
+                            smartCardFilter = false
+                            onTagFilterSelect(tagName)
+                        },
                         label = {
                             Text(
                                 text = "$tagName ($count)",
@@ -419,7 +471,8 @@ fun VaultScreen(
                     }
                 }
 
-                filteredEntries.isEmpty() -> {
+                filteredEntries.isEmpty() && visibleApps.isEmpty() -> {
+                    val isEmpty = session.entries.isEmpty() && activeApps.isEmpty()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -438,15 +491,15 @@ fun VaultScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                             )
                             Text(
-                                text = if (session.entries.isEmpty()) "Vault is empty" else "No matching entries",
+                                text = if (isEmpty) "Vault is empty" else "No matching entries",
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1
                             )
                             Text(
-                                text = if (session.entries.isEmpty()) {
-                                    "Tap + to add your first password or 2FA account."
-                                } else {
-                                    "Adjust your search query or clear the active filter."
+                                text = when {
+                                    !isEmpty -> "Adjust your search query or clear the active filter."
+                                    offeredApps.isEmpty() -> "Tap + to add your first password or 2FA account."
+                                    else -> "Tap + to add a password, a 2FA account or a smart card."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -456,13 +509,25 @@ fun VaultScreen(
                 }
 
                 else -> {
+                    val listState = rememberLazyListState()
+                    // The list keeps its first entry in place, so a card added above it would be out of sight
+                    var previousApps by rememberSaveable { mutableIntStateOf(visibleApps.size) }
+                    LaunchedEffect(visibleApps.size) {
+                        val added = visibleApps.size - previousApps
+                        previousApps = visibleApps.size
+                        if (added > 0 && listState.firstVisibleItemIndex <= added) listState.scrollToItem(0)
+                    }
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentPadding = PaddingValues(top = 2.dp, bottom = 92.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        items(visibleApps, key = { it.name }) { app ->
+                            SmartCardAppCard(app, session, onClick = { onOpenSmartCardApp(app) })
+                        }
                         items(filteredEntries, key = { it.id }) { entry ->
                             VaultEntryCard(
                                 entry = entry,
@@ -496,7 +561,7 @@ fun VaultScreen(
 
         if (!isSelectionMode) {
             FloatingActionButton(
-                onClick = onAddEntryClick,
+                onClick = { if (offeredApps.isEmpty()) onAddEntryClick() else addSheetOpen = true },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
@@ -504,9 +569,24 @@ fun VaultScreen(
                     .padding(18.dp)
                     .testTag("add_entry_fab")
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Add entry")
+                Icon(Icons.Rounded.Add, contentDescription = "Add")
             }
         }
+    }
+
+    if (addSheetOpen) {
+        AddToDongleSheet(
+            apps = addableApps,
+            onAddLogin = {
+                addSheetOpen = false
+                onAddEntryClick()
+            },
+            onAddApp = { app ->
+                addSheetOpen = false
+                onAddSmartCardApp(app)
+            },
+            onDismiss = { addSheetOpen = false }
+        )
     }
 
     // Bulk Delete Confirmation & Progress Dialog
