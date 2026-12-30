@@ -22,7 +22,7 @@ The protocol runs identically over **BLE GATT** and **USB-OTG Vendor Bulk**. Bot
   - **TX Characteristic (ESP32 → Phone):** `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (`NOTIFY`)
 
 ### 1.2 USB-OTG Composite Device (TinyUSB)
-To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FIFOs**, including EP0), the firmware uses **all 5 IN endpoints** (EP0 plus the 4 below), so no further IN endpoint can be added:
+To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FIFOs**, including EP0), the firmware uses **all 5 IN endpoints** (EP0 plus the 4 below) when it is built with the optional smart card, so no further IN endpoint can be added:
 1. **Interface 0 — USB HID Keyboard (PC Auto-Type):** `1 IN` endpoint (EP1 IN, 8-byte boot keyboard report).
 2. **Interface 1 — USB Vendor Bulk (Phone Companion):** `1 IN + 1 OUT` endpoints (EP2 IN, EP2 OUT, 64-byte Full-Speed Bulk).
    - `bInterfaceClass = 0xFF` (Vendor Specific)
@@ -33,9 +33,11 @@ To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FI
    - Supports CTAPHID (`INIT`, `PING`, `CBOR`, `CANCEL`, `WINK`, `LOCK`, `ERROR`, `KEEPALIVE` with `PROCESSING=1` / `UPNEEDED=2` every 100 ms).
    - Supports CTAP2.0 Discoverable Credentials (Passkeys, `ES256` / COSE `-7`, `fmt: "none"`), `authenticatorGetInfo (0x04)`, `authenticatorClientPIN (0x06)` PIN Protocol v1 (16-byte `pinToken`, NVS retry counter, max 8), `authenticatorMakeCredential (0x01)`, `authenticatorGetAssertion (0x02)`, `authenticatorGetNextAssertion (0x08)`, and boot-window `authenticatorReset (0x07)` (10 s after `ESP_RST_POWERON` power-on + physical `BOOT` press, preserves password vault; non-power-on resets keep the per-boot consecutive PIN fail limit). Assertions fail with `CTAP2_ERR_PROCESSING` if sign counter persistence fails.
    - Private keys are stored encrypted at rest in LittleFS `/vault/passkeys.bin` using 256-bit `FIDO_KEY` (`AES-256-GCM`). `/vault/fido_meta.bin` wraps `FIDO_KEY` with `VEK` and (when `clientPin` is set) with `PBKDF2-HMAC-SHA256(LEFT(SHA-256(pin), 16), salt, 100000)` for standalone PC Passkey logins without the phone. Both discoverable (`rk: true`) and non-discoverable (`rk: false` / omitted) credentials are persisted encrypted in `/vault/passkeys.bin` with a `"discoverable"` flag so desktop security keys remain visible, manageable, and backed up (`allowList` and empty-`allowList` Passkey logins both match stored credentials for that `rp_id_hash`, emitting `0x04: user` for empty-`allowList` or discoverable assertions). Legacy 92-byte AES-256-GCM wrapped non-discoverable credential IDs remain accepted on lookup/exclude.
-4. **Interface 3 — USB CCID Smart Card:** `1 IN + 1 OUT` endpoints (`EP4 IN 0x84`, `EP4 OUT 0x04`, 64-byte Bulk, `bInterfaceClass = 0x0B`). The optional interrupt IN endpoint is omitted because no TX FIFO is left.
+4. **Interface 3 — USB CCID Smart Card (optional, not in the default build):** `1 IN + 1 OUT` endpoints (`EP4 IN 0x84`, `EP4 OUT 0x04`, 64-byte Bulk, `bInterfaceClass = 0x0B`). The optional interrupt IN endpoint is omitted because no TX FIFO is left.
    - One slot with an always-present virtual `T=1` card, short + extended APDU level exchange, `dwMaxCCIDMessageLength = 3072`.
-   - No applets are implemented yet: `SELECT` returns `6A82`, any other instruction returns `6D00`.
+   - One applet: PIV (NIST SP 800-73), AID `A0 00 00 03 08 00 00 10 00 01 00`, with key slots `9A`, `9C` and `9D` (P-256, P-384, RSA-2048). Card commands: `SELECT`, `GET DATA`, `VERIFY`, `CHANGE REFERENCE DATA`, `RESET RETRY COUNTER`, `GENERAL AUTHENTICATE`, `GET RESPONSE`, with command and response chaining. `PUT DATA` and `GENERATE ASYMMETRIC KEY PAIR` return `6982`: keys and certificates are managed only through opcodes `0x70`–`0x77`.
+   - PIN 6 to 8 digits (5 tries), PUK 8 digits (3 tries). `9A` and `9D` need the PIN once per card session, `9C` once per signature. Keys generated with `touch` also need a `BOOT` press (15 s) for each use.
+   - While a command runs, the reader sends a CCID time extension every second.
 
 - **USB VID / PID (Development):** VID `0x303A` (Espressif), PID `0x4005` (Custom Dev PID).
 
@@ -74,7 +76,7 @@ Before sending the master password or any sensitive command, the client and dong
    - `info = "VaultKey-Session-v1"`
    - `K_c2d` (32 bytes, Client → Device) and `K_d2c` (32 bytes, Device → Client).
 4. ESP32 replies with `RSP_HELLO` containing `D_pub` (32 bytes), `device_nonce` (16 bytes), `fw_version` (3 bytes), `lock_state` (1 byte: `0=Locked`, `1=Unlocked`, `2=Uninitialized`), and `features` (4 bytes LE).
-   - **Features:** One bit for each optional part the firmware was built with; none is assigned yet. Ignore unknown bits; an assigned bit is never reused. Older firmware ends after `lock_state`, which means no features, and later versions may append more bytes. Like `fw_version`, this field is neither encrypted nor authenticated: it can be changed in transit without breaking the session. Use it only to decide what to offer, never for a security decision; the firmware checks every command itself.
+   - **Features:** One bit for each optional part the firmware was built with: bit 0 = PIV smart card. Ignore unknown bits; an assigned bit is never reused. Older firmware ends after `lock_state`, which means no features, and later versions may append more bytes. Like `fw_version`, this field is neither encrypted nor authenticated: it can be changed in transit without breaking the session. Use it only to decide what to offer, never for a security decision; the firmware checks every command itself.
    - **Session-Bound Lock Visibility:** If another transport has unlocked the vault, `RSP_HELLO` and `CMD_PING` report `lock_state=0` (`Locked`) and `entry_count=0` until the current transport session authenticates with `CMD_UNLOCK`.
 5. **All subsequent frames** MUST set `Flags = 0x01` and encrypt the inner command payload with `AES-256-GCM`:
    - **Nonce (12 bytes):** `direction_prefix (4B: 0x00000001 for C->D, 0x00000002 for D->C) || msg_counter (8B LE)` (strictly incremented per message; resets on disconnect).
@@ -129,6 +131,16 @@ Inside the decrypted payload (or plaintext for `HELLO`/`PING`), every message ha
 | `0x61` | `CMD_DELETE_PASSKEY` | C → D | Yes | Vault unlocked only. `{"id": 1}`. Deletes discoverable Passkey from encrypted `/vault/passkeys.bin`. |
 | `0x62` | `CMD_GET_FIDO_STATUS` | C → D | Yes | Returns `{"pin_set": bool, "retries_remaining": 0..8, "max_retries": 3..8, "blocked": bool, "passkey_count": N, "last_trace": [...]}` (`passkey_count` is `0` while locked; hitting `0` retries locks FIDO2 non-destructively without wiping `/vault/passkeys.bin`; optional zero-secret `last_trace` holds up to 12 recent CTAP2 command/status tags). |
 | `0x63` | `CMD_SET_FIDO_PIN` | C → D | Yes | Unlocked session only. Supports three modes: (1) Set/change PIN with `{"current_pin":"..." (if set),"new_pin":"...","max_retries":optional 3..8}` (`4..63` UTF-8 bytes; verifies `current_pin` against NVS retry counter, resets to `max_retries`). (2) Non-destructive Master-Password recovery (works when blocked at `0` retries or forgotten) with `{"master_password":"...","new_pin":"...","max_retries":optional 3..8}` (verifies Master Password against `/vault/header.bin` with NVS rate limiting, re-wraps existing `FIDO_KEY`, resets retries to `max_retries`, preserves 100% of `/vault/passkeys.bin`). (3) Update max retry policy only with `{"max_retries":3..8}` (clamps current retries down if lowered). |
+| `0x70` | `CMD_PIV_GET_STATUS` | C → D | Yes | `{}` → `{"configured": bool, "manageable": bool, "pin_retries": 0..5, "puk_retries": 0..3, "job": {"state": "idle"\|"running"\|"done"\|"failed", "slot": "9a"}, "slots": [{"slot": "9a", "alg": "p256"\|"p384"\|"rsa2048"\|null, "touch": bool, "has_cert": bool, "cert_len": N, "pubkey": "<base64>"}]}`. `manageable` is `false` after a vault restore: the PIN still works on a PC, but the app can only reset PIV. `pubkey` is `04 \|\| X \|\| Y` or the 256-byte RSA modulus (exponent 65537). |
+| `0x71` | `CMD_PIV_SET_PIN` | C → D | Yes | First use: `{"new_pin": "...", "new_puk": "..."}` (PIN 6 to 8 digits, PUK 8 digits). Later: `{"master_password": "..."}` with either `"new_pin"` or `"new_puk"`. Restores the retry counter. Returns `{"pin_retries": 5, "puk_retries": 3}`. |
+| `0x72` | `CMD_PIV_GENERATE_KEY` | C → D | Yes | `{"slot": "9a"\|"9c"\|"9d", "alg": "...", "touch": bool, "overwrite": bool}` + `BOOT` press. Returns OK when generation has started; poll `CMD_PIV_GET_STATUS`. RSA-2048 can take minutes. Replacing a key deletes its certificate. |
+| `0x73` | `CMD_PIV_SIGN` | C → D | Yes | `{"slot": "...", "digest": "<base64>"}` + `BOOT` press → `{"signature": "<base64>"}`. SHA-256 digest for P-256 and RSA (PKCS#1 v1.5 padding added by the firmware), SHA-384 for P-384. ECDSA signatures are DER, RSA signatures 256 raw bytes. Used for self-signed certificates and CSRs. |
+| `0x74` | `CMD_PIV_PUT_CERT` | C → D | Yes | `{"slot": "...", "offset": 0, "total": N, "data": "<base64>"}`: DER certificate, `N` at most 2800, chunks of at most 1024 bytes in order. Stored when the last chunk arrives. |
+| `0x75` | `CMD_PIV_GET_CERT` | C → D | Yes | `{"slot": "...", "offset": N}` → `{"total": N, "data": "<base64>"}`, at most 1024 bytes per reply. |
+| `0x76` | `CMD_PIV_DELETE` | C → D | Yes | `{"slot": "...", "key": bool, "cert": bool}`. `BOOT` press when `key` is `true`. |
+| `0x77` | `CMD_PIV_RESET` | C → D | Yes | `{"master_password": "..."}` + `BOOT` press. Erases all PIV keys, certificates, the PIN and the PUK. |
+
+Firmware built without PIV (`CONFIG_VAULTKEY_PIV=n`, the default) answers `0x70` to `0x77` with `ERR_INVALID_FORMAT`, like any unknown opcode and like firmware older than these commands. With `CONFIG_VAULTKEY_CCID=n` there is no USB interface 3 either.
 
 ### 4.2 Standard Status Codes (Byte 1 of Response)
 - `0x00` `OK`
@@ -140,7 +152,7 @@ Inside the decrypted payload (or plaintext for `HELLO`/`PING`), every message ha
 - `0x06` `ERR_TOUCH_TIMEOUT` (User did not press `BOOT` button within 10 s)
 - `0x07` `ERR_INVALID_FORMAT`
 - `0x08` `ERR_STORAGE_FULL` (Storage or internal failure)
-- `0x09` `ERR_NO_SPACE` (Too little free storage for the operation. Refused up front; nothing was changed)
+- `0x09` `ERR_NO_SPACE` (PIV setup, key generation and certificates need 64 KB of free storage. Refused before the `BOOT` prompt; nothing was changed)
 
 ---
 
@@ -151,8 +163,8 @@ Inside the decrypted payload (or plaintext for `HELLO`/`PING`), every message ha
   - **Solid Blue:** BLE/USB Connected (Locked).
   - **Solid Green:** Unlocked & Ready.
   - **Fast Yellow Blink:** Waiting for physical `BOOT` button confirmation (Auto-Type).
-  - **Pulsing Cyan:** Waiting for physical `BOOT` button User Presence confirmation (FIDO2 / Passkeys).
+  - **Pulsing Cyan:** Waiting for physical `BOOT` button User Presence confirmation (FIDO2 / Passkeys, PIV keys that require touch).
   - **Brief White/Cyan Wink:** `CTAPHID_WINK` device identification.
 - **Physical `BOOT` Button:**
-  - **Short Press:** Confirms pending `CMD_INIT_VAULT` or `CMD_IMPORT_CHUNK` (10 s cap, cancelled on disconnect; concurrent touch waits rejected), opt-in Auto-Type (when `require_touch=true`), or FIDO2 User Presence (15 s timeout).
-  - **Long Press (3 seconds):** Immediately locks the vault (zeroizes RAM).
+  - **Short Press:** Confirms pending `CMD_INIT_VAULT`, `CMD_IMPORT_CHUNK`, `CMD_PIV_GENERATE_KEY`, `CMD_PIV_SIGN`, `CMD_PIV_DELETE` (with `key`) or `CMD_PIV_RESET` (10 s cap, cancelled on disconnect; concurrent touch waits rejected), opt-in Auto-Type (when `require_touch=true`), FIDO2 User Presence (15 s timeout), or the use of a PIV key that requires touch (15 s timeout).
+  - **Long Press (3 seconds):** Immediately locks the vault (zeroizes RAM) and ends the PIV card session.

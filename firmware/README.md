@@ -42,12 +42,29 @@ idf.py -B build/n16r8 -p <PORT> flash
 - The onboard WS2812 LED defaults to `GPIO 48`. Some DevKitC v1.1 boards use `GPIO 38`, and some boards ship with an open RGB solder jumper that needs to be bridged.
 - Uses the standard 4 MB partition table; the remaining flash is unused.
 
+### With the smart card
+The PIV smart card is optional and **off by default**. `sdkconfig.piv` turns it on:
+```bash
+idf.py -B build/piv -D SDKCONFIG=build/piv/sdkconfig -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.piv" build
+idf.py -B build/piv -p <PORT> flash
+```
+For another board, put its file in between, for example `"sdkconfig.defaults;sdkconfig.xiao_esp32s3;sdkconfig.piv"`.
+
+It sets two options, which are also in `idf.py menuconfig -> VaultKey-S3 Board & Security Configuration`. An `sdkconfig` from an earlier build keeps its old values:
+
+| Option | When disabled |
+| --- | --- |
+| **USB smart card reader (CCID)** | No reader and no PIV: the USB interface and all smart card code are left out |
+| **PIV smart card application** | The computer sees the reader, but its card has no applications |
+
+The app learns this when it connects and offers the smart card only if the firmware has PIV. If you flash firmware without PIV, the PIV keys already on the dongle stay in flash, encrypted. To remove them, erase the card in the app first.
+
 ## Security & USB Composite Summary
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
 - **Vault at Rest:** Hardware-midstate `PBKDF2-HMAC-SHA256` (100,000 iterations) wraps a random 256-bit `VEK` in internal SRAM (zeroized on lock, timeout, disconnect, or 3 s `BOOT` hold). Up to 256 encrypted logins and 64 discoverable Passkeys.
-- **USB Composite Endpoints:** `EP0` (Control) + `EP1 IN` (Boot HID Keyboard) + `EP2 IN/OUT` (Vendor Bulk `0xFF/0x56/0x01`) + `EP3 IN/OUT` (FIDO2 CTAPHID `0xF1D0`, 64-byte Interrupt) + `EP4 IN/OUT` (CCID smart card, 64-byte Bulk, no applets yet).
+- **USB Composite Endpoints:** `EP0` (Control) + `EP1 IN` (Boot HID Keyboard) + `EP2 IN/OUT` (Vendor Bulk `0xFF/0x56/0x01`) + `EP3 IN/OUT` (FIDO2 CTAPHID `0xF1D0`, 64-byte Interrupt) + `EP4 IN/OUT` (CCID smart card, 64-byte Bulk, PIV; optional).
 
 ## Smart Card (CCID) on Linux
 `libccid` only accepts readers listed in its `Info.plist`, so add VID `0x303A`, PID `0x4005` and a friendly name at the same position of `ifdVendorID`, `ifdProductID` and `ifdFriendlyName`, restart `pcscd`, then run `pcsc_scan`. Package updates overwrite that file.
 
-CCID message-layer tests run on the host without ESP-IDF: `make -C firmware/test_host`.
+The tests of the CCID and APDU layers, the PIV application and the PIV key store run on the host without ESP-IDF: `make -C firmware/test_host`. The key store tests need the OpenSSL development headers.

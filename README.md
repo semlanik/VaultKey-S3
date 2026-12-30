@@ -5,7 +5,7 @@
 <h1 align="center">VaultKey-S3</h1>
 
 <p align="center">
-  Open-source ESP32-S3 hardware password manager, offline 2FA authenticator, and USB FIDO2/CTAP2 Passkey security key — paired with a Material 3 Android app.
+  Open-source ESP32-S3 hardware password manager, offline 2FA authenticator, USB FIDO2/CTAP2 Passkey security key, and optional PIV smart card — paired with a Material 3 Android app.
 </p>
 
 <p align="center">
@@ -44,6 +44,7 @@
 ## Features
 
 - **USB FIDO2 / CTAP2.0 Passkeys:** Discoverable (`ES256`) and non-discoverable USB Passkeys over `EP3` CTAPHID with physical `BOOT` button confirmation and pulsing cyan LED.
+- **PIV Smart Card (USB CCID, optional):** Off by default; the firmware must be [built with it](firmware/README.md#with-the-smart-card). Three keys (`9A` authentication, `9C` signature, `9D` key management) with P-256, P-384 or RSA-2048 for Windows sign-in, SSH, document signing and mail decryption. Add it with `+` in the Vault tab, create keys, certificates and certificate requests in the app, and use them on a PC with a PIN.
 - **Non-Destructive PIN Lockout:** Configurable max PIN attempts (`3`, `5`, or `8`, default `8`). Reaching `0` blocks USB FIDO2 without wiping Passkeys; recover inside the app using your Master Password.
 - **High-Capacity Encrypted Vault:** Holds up to **256** login/TOTP entries and **64** discoverable Passkeys in a 1 MB LittleFS partition using paginated listing and PSRAM staging.
 - **Offline Hardware TOTP:** RFC 6238 codes are computed solely on the ESP32-S3; seeds never leave the dongle. Time syncs automatically on connect.
@@ -62,6 +63,7 @@
 1. **Flash firmware:** Open the [**1-Click Web Flasher**](https://mohammask.github.io/VaultKey-S3/), hold `BOOT` (`GPIO 0`), plug in your ESP32-S3 board, and click **Install VaultKey-S3**. When updating an existing dongle, leave **Erase device** unchecked to preserve `nvs` and `vault` data (export a `.vkbk` backup first as good practice). For fresh/blank boards, the merged binary can be flashed manually at `0x0`; to update an existing board via `esptool`, flash only the app binary at `0x10000`.
 2. **Install Android app:** Download `app-release.apk` from [**GitHub Releases**](https://github.com/Mohammask/VaultKey-S3/releases/latest) and verify it against `SHA256SUMS.txt`.
 3. **Initialize vault:** Connect via **Bluetooth LE** or **USB-OTG**, set a strong Master Password, and optionally set a FIDO2 PIN under **Passkeys**.
+4. **Smart card (optional):** Needs firmware [built with it](firmware/README.md#with-the-smart-card). With the vault unlocked, tap **+** in the **Vault** tab, choose **PIV** and set a PIN and a PUK. Then open **PIV smart card** in the vault to generate a key and create or import its certificate. Write the PUK down.
 
 ## Security Architecture
 
@@ -71,6 +73,7 @@
 | **Master KDF** | Hardware-midstate `PBKDF2-HMAC-SHA256` (`100,000` iterations, random 16-byte salt) |
 | **Transport Tunnel** | Ephemeral `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + directional `AES-256-GCM` counters |
 | **FIDO2 Passkeys** | Dedicated 256-bit `FIDO_KEY` dual-wrapped by `VEK` and PIN-derived `KEK`; private keys never leave the chip |
+| **PIV Smart Card** | Dedicated 256-bit `PIV_KEY` wrapped by `VEK`, PIN and PUK; keys are generated on the chip, never exported and not part of backups |
 | **Lockout & Recovery** | NVS-persisted rate limits; `0` PIN retries blocks USB FIDO2 non-destructively until Master Password recovery |
 | **Backups** | Encrypted `.vkbk` v2 snapshots (v1 compatible) with SHA-256 verification |
 | **eFuses / Bootloader** | Secure Boot and Flash Encryption remain **disabled by default** for DIY reflashing (see [SECURITY.md](SECURITY.md)) |
@@ -102,7 +105,7 @@ For a signed release APK, copy `android/keystore.properties.example` to `android
 
 ```text
 VaultKey-S3/
-├── firmware/       # ESP-IDF v6.1.1 firmware (NimBLE, TinyUSB composite, CTAP2, LittleFS)
+├── firmware/       # ESP-IDF v6.1.1 firmware (NimBLE, TinyUSB composite, CTAP2, PIV, LittleFS)
 ├── android/        # Kotlin + Jetpack Compose Material 3 app (com.vaultkey.s3)
 ├── docs/           # Web flasher, merged firmware, logo assets, screenshots
 ├── PROTOCOL.md     # Wire protocol specification (v1.2.4)
