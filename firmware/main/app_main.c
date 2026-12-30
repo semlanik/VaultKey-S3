@@ -5,10 +5,12 @@
 #include "vk_crypto.h"
 #include "vk_ctaphid.h"
 #include "vk_fido_store.h"
+#include "vk_piv_store.h"
 #include "vk_storage.h"
 #include "vk_usb.h"
 #include "vk_ux.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_psram.h"
 #include "nvs_flash.h"
@@ -22,6 +24,9 @@ static void on_usb_rx(const uint8_t *data, size_t len)
 
 static void on_usb_conn(bool mounted)
 {
+    if (!mounted) {
+        vk_piv_store_lock();        /* Unplugging need not trigger a CCID class reset */
+    }
     vk_cmd_on_transport_state(VK_TRANSPORT_USB, mounted);
 }
 
@@ -38,6 +43,7 @@ static void on_ble_conn(bool connected)
 static void on_boot_long_press_lock(void)
 {
     vk_storage_lock();
+    vk_piv_store_lock();            /* The card session is independent of the vault lock */
     vk_cmd_notify_lock_changed();
 }
 
@@ -60,6 +66,7 @@ void app_main(void)
     ESP_ERROR_CHECK(vk_ux_init(on_boot_long_press_lock));
     ESP_ERROR_CHECK(vk_storage_init());
     ESP_ERROR_CHECK(vk_fido_store_init());
+    ESP_ERROR_CHECK(vk_piv_store_init());
     ESP_ERROR_CHECK(vk_cmd_handler_init());
     ESP_ERROR_CHECK(vk_ctaphid_init());
     ESP_ERROR_CHECK(vk_ccid_init());
@@ -69,4 +76,7 @@ void app_main(void)
     ESP_LOGI(TAG, "VaultKey-S3 v%u.%u.%u firmware ready (HID Kbd + Vendor Bulk + FIDO2 CTAP2 + CCID, lock_state=%d)",
              (unsigned)VK_FW_VER_MAJOR, (unsigned)VK_FW_VER_MINOR, (unsigned)VK_FW_VER_PATCH,
              (int)vk_storage_get_lock_state());
+    ESP_LOGI(TAG, "Free internal heap: %u bytes (largest block %u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
