@@ -1,6 +1,8 @@
 #include "vk_storage.h"
 #include "vk_crypto.h"
 #include "vk_fido_store.h"
+#include "vk_cmd_piv.h"
+#include "vk_piv_store.h"
 #include "vk_totp.h"
 #include "vk_cmd_handler.h"
 #include "board_config.h"
@@ -155,6 +157,8 @@ static void vk_lock_all_locked(void)
     vk_crypto_zeroize(s_vek, sizeof(s_vek));
     memset(s_session_unlocked, 0, sizeof(s_session_unlocked));
     vk_fido_store_on_vault_locked();
+    vk_piv_store_cancel_job();      /* A generated key could not be stored without VEK */
+    vk_cmd_piv_staging_reset();
     vk_free_export_buf();
     vk_free_import_buf();
     if (s_autolock_timer) {
@@ -1043,6 +1047,10 @@ void vk_storage_on_session_closed(vk_transport_id_t transport)
     }
     bool was_owner = s_session_unlocked[transport];
     s_session_unlocked[transport] = false;
+    if (was_owner) {
+        vk_piv_store_cancel_job();
+        vk_cmd_piv_staging_reset();
+    }
     if (was_owner && !vk_any_session_unlocked_locked()) {
         ESP_LOGI(TAG, "Owning session closed (transport=%d); locking vault and zeroizing VEK",
                  (int)transport);

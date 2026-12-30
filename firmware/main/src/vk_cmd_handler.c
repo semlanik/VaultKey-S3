@@ -1,5 +1,6 @@
 #include "vk_cmd_handler.h"
 #include "vk_ble.h"
+#include "vk_cmd_piv.h"
 #include "vk_crypto.h"
 #include "vk_ctap2.h"
 #include "vk_fido_store.h"
@@ -301,6 +302,15 @@ static bool vk_opcode_works_locked(uint8_t opcode)
     default:
         return false;
     }
+}
+
+static uint32_t s_piv_conn_gen;     /* Connection that sent the PIV command being handled (vk_cmd task only) */
+
+static bool vk_piv_presence(vk_transport_id_t transport)
+{
+    bool touched = vk_wait_for_presence(transport, s_piv_conn_gen);
+    vk_refresh_led();
+    return touched && vk_storage_is_unlocked_for(transport);    /* The vault may have been locked meanwhile */
 }
 
 static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
@@ -1088,6 +1098,22 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         break;
     }
 
+    case VK_CMD_PIV_GET_STATUS:
+    case VK_CMD_PIV_SET_PIN:
+    case VK_CMD_PIV_GENERATE_KEY:
+    case VK_CMD_PIV_SIGN:
+    case VK_CMD_PIV_PUT_CERT:
+    case VK_CMD_PIV_GET_CERT:
+    case VK_CMD_PIV_DELETE:
+    case VK_CMD_PIV_RESET: {
+        cJSON *rsp = NULL;
+        s_piv_conn_gen = s_conn_gen[transport];
+        vk_status_t st = vk_cmd_piv_dispatch(transport, opcode, req, vk_piv_presence, &rsp);
+        vk_send_cjson_rsp(transport, true, opcode, st, rsp);
+        cJSON_Delete(rsp);
+        break;
+    }
+
     default:
         ESP_LOGW(TAG, "Unknown opcode 0x%02x", opcode);
         vk_send_json_rsp(transport, was_encrypted, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
@@ -1100,6 +1126,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
     vk_zeroize_cjson_string(req, "master_password");
     vk_zeroize_cjson_string(req, "current_pin");
     vk_zeroize_cjson_string(req, "new_pin");
+    vk_zeroize_cjson_string(req, "new_puk");
     vk_zeroize_cjson_string(req, "pass");
     vk_zeroize_cjson_string(req, "totp_secret");
     cJSON_Delete(req);

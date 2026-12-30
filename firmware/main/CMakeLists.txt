@@ -21,6 +21,7 @@ idf_component_register(
         "src/vk_piv_store_keys.c"
         "src/vk_piv_store_job.c"
         "src/vk_crypto_piv.c"
+        "src/vk_cmd_piv.c"
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_cmd_handler.c"

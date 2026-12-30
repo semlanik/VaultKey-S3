@@ -85,6 +85,14 @@ typedef enum {
     VK_CMD_DELETE_PASSKEY   = 0x61,
     VK_CMD_GET_FIDO_STATUS  = 0x62,
     VK_CMD_SET_FIDO_PIN     = 0x63,
+    VK_CMD_PIV_GET_STATUS   = 0x70,
+    VK_CMD_PIV_SET_PIN      = 0x71,
+    VK_CMD_PIV_GENERATE_KEY = 0x72,
+    VK_CMD_PIV_SIGN         = 0x73,
+    VK_CMD_PIV_PUT_CERT     = 0x74,
+    VK_CMD_PIV_GET_CERT     = 0x75,
+    VK_CMD_PIV_DELETE       = 0x76,
+    VK_CMD_PIV_RESET        = 0x77,
 } vk_opcode_t;
 
 /* Inner status codes (PROTOCOL.md Section 4.2) */
