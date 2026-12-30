@@ -42,6 +42,39 @@ bool vk_ccid_proto_feed(vk_ccid_proto_t *p, const uint8_t *pkt, size_t len);
 /* Handles the pending message; returns the length of the reply in p->tx (0 = nothing to send). */
 size_t vk_ccid_proto_process(vk_ccid_proto_t *p);
 
+/* Time extension request: RDR_to_PC_DataBlock without data, bStatus 0x80, bError 0x01. Returns VK_CCID_HDR_LEN. */
+size_t vk_ccid_proto_build_wtx(uint8_t out[VK_CCID_HDR_LEN], uint8_t slot, uint8_t seq);
+
+/*
+ * Decides what goes to the bulk IN endpoint next, so a time extension never collides with the reply.
+ * The caller serializes calls and performs the returned action. Start each command with processing = true, all else false.
+ */
+typedef struct {
+    bool processing;        /* An XfrBlock is being worked on */
+    bool wtx_in_flight;
+    bool reply_pending;     /* The reply waits for the WTX to finish */
+    bool reply_in_flight;
+    bool zlp_pending;       /* Set by the caller before CCID_IN_EV_REPLY when the reply is a multiple of 64 bytes */
+} vk_ccid_in_t;
+
+typedef enum {
+    CCID_IN_EV_TICK,        /* 1 s timer */
+    CCID_IN_EV_REPLY,       /* The reply is ready in the buffer */
+    CCID_IN_EV_COMPLETE,    /* An IN transfer finished */
+    CCID_IN_EV_WTX_FAILED,  /* Submitting the WTX failed: no completion will follow */
+    CCID_IN_EV_RESET,       /* Bus reset: everything in flight is gone */
+} vk_ccid_in_event_t;
+
+typedef enum {
+    CCID_IN_NONE,
+    CCID_IN_SEND_WTX,
+    CCID_IN_SEND_REPLY,
+    CCID_IN_SEND_ZLP,
+    CCID_IN_DONE,           /* Reply fully sent: wipe the buffers and arm bulk OUT */
+} vk_ccid_in_action_t;
+
+vk_ccid_in_action_t vk_ccid_in_next(vk_ccid_in_t *st, vk_ccid_in_event_t ev);
+
 #ifdef __cplusplus
 }
 #endif

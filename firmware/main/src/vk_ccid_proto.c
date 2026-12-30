@@ -205,3 +205,80 @@ size_t vk_ccid_proto_process(vk_ccid_proto_t *p)
         return finish(p, type, 0, CMD_FAILED, ERR_CMD_NOT_SUPPORTED, 0);
     }
 }
+
+size_t vk_ccid_proto_build_wtx(uint8_t out[VK_CCID_HDR_LEN], uint8_t slot, uint8_t seq)
+{
+    out[0] = RDR_DATA_BLOCK;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = 0;
+    out[5] = slot;
+    out[6] = seq;
+    out[7] = 0x80;
+    out[8] = 0x01;
+    out[9] = 0;
+    return VK_CCID_HDR_LEN;
+}
+
+static vk_ccid_in_action_t send_pending_reply(vk_ccid_in_t *st)
+{
+    if (st->reply_pending) {
+        st->reply_pending = false;
+        st->reply_in_flight = true;
+        return CCID_IN_SEND_REPLY;
+    }
+    return CCID_IN_NONE;
+}
+
+vk_ccid_in_action_t vk_ccid_in_next(vk_ccid_in_t *st, vk_ccid_in_event_t ev)
+{
+    switch (ev) {
+    case CCID_IN_EV_TICK:
+        if (st->processing && !st->wtx_in_flight && !st->reply_pending && !st->reply_in_flight) {
+            st->wtx_in_flight = true;
+            return CCID_IN_SEND_WTX;
+        }
+        return CCID_IN_NONE;
+
+    case CCID_IN_EV_REPLY:
+        if (!st->processing) {
+            return CCID_IN_NONE;
+        }
+        st->processing = false;
+        if (st->wtx_in_flight) {
+            st->reply_pending = true;
+            return CCID_IN_NONE;
+        }
+        st->reply_in_flight = true;
+        return CCID_IN_SEND_REPLY;
+
+    case CCID_IN_EV_COMPLETE:
+        if (st->wtx_in_flight) {
+            st->wtx_in_flight = false;
+            return send_pending_reply(st);
+        }
+        if (st->reply_in_flight) {
+            if (st->zlp_pending) {
+                st->zlp_pending = false;
+                return CCID_IN_SEND_ZLP;
+            }
+            st->reply_in_flight = false;
+            return CCID_IN_DONE;
+        }
+        return CCID_IN_NONE;
+
+    case CCID_IN_EV_WTX_FAILED:
+        st->wtx_in_flight = false;
+        return send_pending_reply(st);
+
+    case CCID_IN_EV_RESET:
+        st->processing = false;
+        st->wtx_in_flight = false;
+        st->reply_pending = false;
+        st->reply_in_flight = false;
+        st->zlp_pending = false;
+        return CCID_IN_NONE;
+    }
+    return CCID_IN_NONE;
+}

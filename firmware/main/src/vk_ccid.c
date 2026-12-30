@@ -1,7 +1,11 @@
 #include "vk_ccid.h"
+#include "vk_apdu.h"
 #include "vk_crypto.h"
+#include "vk_piv.h"
+#include "vk_piv_store.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tusb.h"
@@ -10,16 +14,22 @@
 static const char *TAG = "vk_ccid";
 
 #define CCID_REQ_ABORT  0x01
+#define PC_XFR_BLOCK    0x6F
+#define WTX_PERIOD_US   1000000     /* Well below the 5 s after which hosts give up */
+#define CCID_STACK      10240       /* PBKDF2, RSA and file access run in this task, as in vk_cmd and vk_fido */
 
 /*
  * The buffers have one owner at a time:
  *   RECEIVING  -> TinyUSB task (bulk OUT armed)
  *   PROCESSING -> vk_ccid task (bulk OUT not armed, so the host is held off)
- *   SENDING    -> USB hardware (bulk IN in flight)
+ *   SENDING    -> USB hardware (bulk IN in flight, or waiting for a time extension to leave)
+ * s_in decides what may go to the bulk IN endpoint; only the time extension uses its own buffer.
+ *
+ * All state below changes in the TinyUSB task only, where bus reset, transfer callbacks and deferred functions run one
+ * after the other. The vk_ccid task and the timer hand over with usbd_defer_func(), so a bus reset cannot come between.
  */
 typedef enum { CCID_RECEIVING, CCID_PROCESSING, CCID_SENDING } ccid_state_t;
 
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static ccid_state_t s_state = CCID_RECEIVING;
 static bool s_open = false;
 static uint32_t s_generation = 0;   /* Bumped on every bus reset / configuration */
@@ -27,26 +37,29 @@ static uint8_t s_rhport = 0;
 static uint8_t s_itf = 0;
 static uint8_t s_ep_out = 0;
 static uint8_t s_ep_in = 0;
-static bool s_zlp_pending = false;
+static vk_ccid_in_t s_in;
+static size_t s_reply_len = 0;      /* Written by the vk_ccid task before it hands over */
+static uint32_t s_cmd_generation = 0;
+static bool s_cmd_is_apdu = false;
+static uint8_t s_cmd_slot = 0, s_cmd_seq = 0;
 static TaskHandle_t s_task = NULL;
+static esp_timer_handle_t s_wtx_timer = NULL;
 
 /* Internal SRAM on purpose: PINs and imported keys will pass through these buffers */
 static vk_ccid_proto_t s_proto;
 CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_out_pkt[VK_CCID_PKT_SIZE];
+CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_wtx[VK_CCID_PKT_SIZE];
+static vk_apdu_layer_t s_apdu;
 
-/* No applets yet: a well-formed card that contains no applications */
 static size_t card_apdu(const uint8_t *apdu, size_t len, uint8_t *rsp, size_t rsp_cap)
 {
-    (void)rsp_cap;
-    uint16_t sw = 0x6D00;       /* INS not supported */
-    if (len < 4) {
-        sw = 0x6700;            /* Wrong length */
-    } else if (apdu[1] == 0xA4) {
-        sw = 0x6A82;            /* SELECT: application not found */
-    }
-    rsp[0] = (uint8_t)(sw >> 8);
-    rsp[1] = (uint8_t)(sw & 0xFFu);
-    return 2;
+    return vk_apdu_layer_process(&s_apdu, apdu, len, rsp, rsp_cap);
+}
+
+static void card_reset(void)
+{
+    vk_apdu_layer_reset(&s_apdu);
+    vk_piv_card_reset();
 }
 
 static void arm_out(void)
@@ -65,48 +78,92 @@ static void wipe_buffers(void)
     vk_crypto_zeroize(s_proto.tx, sizeof(s_proto.tx));
 }
 
+static bool submit_in(uint8_t *buf, size_t len)
+{
+    if (!usbd_edpt_claim(s_rhport, s_ep_in)) {
+        return false;
+    }
+    if (!usbd_edpt_xfer(s_rhport, s_ep_in, buf, (uint16_t)len, false)) {
+        usbd_edpt_release(s_rhport, s_ep_in);
+        return false;
+    }
+    return true;
+}
+
+/* Gives the buffers back to the receiver */
+static void finish_command(void)
+{
+    wipe_buffers();
+    s_in = (vk_ccid_in_t){ 0 };
+    s_state = CCID_RECEIVING;
+    if (s_open) {
+        arm_out();
+    }
+}
+
+static void drop_reply(void)
+{
+    ESP_LOGW(TAG, "Reply dropped (USB reset or endpoint error)");
+    vk_ccid_proto_bus_reset(&s_proto);
+    finish_command();
+}
+
+static void send_reply(void)
+{
+    if (!submit_in(s_proto.tx, s_reply_len)) {
+        drop_reply();
+    }
+}
+
+/* A slow command (PBKDF2, RSA, waiting for BOOT) must ask the host for more time, or the host resets the card.
+ * Runs in the TinyUSB task. A tick that comes late finds nothing to extend, or extends the next command early. */
+static void on_wtx_tick(void *arg)
+{
+    (void)arg;
+    if (!s_open || !s_cmd_is_apdu || vk_ccid_in_next(&s_in, CCID_IN_EV_TICK) != CCID_IN_SEND_WTX) {
+        return;
+    }
+    vk_ccid_proto_build_wtx(s_wtx, s_cmd_slot, s_cmd_seq);
+    if (!submit_in(s_wtx, VK_CCID_HDR_LEN)) {
+        vk_ccid_in_next(&s_in, CCID_IN_EV_WTX_FAILED);  /* No reply can be pending yet: it would come from this task */
+    }
+}
+
+static void wtx_timer_cb(void *arg)
+{
+    usbd_defer_func(on_wtx_tick, arg, false);
+}
+
+/* The vk_ccid task has finished the command. Runs in the TinyUSB task. */
+static void on_processed(void *arg)
+{
+    (void)arg;
+    if (!s_open || s_cmd_generation != s_generation || s_reply_len == 0) {
+        drop_reply();       /* The bus was reset while we were working: the reply belongs to nobody */
+        return;
+    }
+    s_state = CCID_SENDING;
+    s_in.zlp_pending = (s_reply_len % VK_CCID_PKT_SIZE) == 0;
+    if (vk_ccid_in_next(&s_in, CCID_IN_EV_REPLY) == CCID_IN_SEND_REPLY) {
+        send_reply();       /* Otherwise ccid_xfer_cb() sends it after the time extension */
+    }
+}
+
+/* Woken once per command, while the state is PROCESSING. It stays so until on_processed() has run. */
 static void vk_ccid_task(void *arg)
 {
     (void)arg;
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        taskENTER_CRITICAL(&s_lock);
-        bool pending = (s_state == CCID_PROCESSING);
-        uint32_t generation = s_generation;
-        taskEXIT_CRITICAL(&s_lock);
-        if (!pending) {
-            continue;
+        bool is_apdu = s_cmd_is_apdu;
+        if (is_apdu) {
+            esp_timer_start_periodic(s_wtx_timer, WTX_PERIOD_US);
         }
-
-        size_t len = vk_ccid_proto_process(&s_proto);
-
-        taskENTER_CRITICAL(&s_lock);
-        bool send = s_open && generation == s_generation && len > 0;
-        if (send) {
-            s_state = CCID_SENDING;
-            s_zlp_pending = (len % VK_CCID_PKT_SIZE) == 0;
+        s_reply_len = vk_ccid_proto_process(&s_proto);
+        if (is_apdu) {
+            esp_timer_stop(s_wtx_timer);
         }
-        taskEXIT_CRITICAL(&s_lock);
-
-        if (send && usbd_edpt_claim(s_rhport, s_ep_in)) {
-            if (usbd_edpt_xfer(s_rhport, s_ep_in, s_proto.tx, (uint16_t)len, false)) {
-                continue; /* ccid_xfer_cb() takes over */
-            }
-            usbd_edpt_release(s_rhport, s_ep_in);
-        }
-
-        /* The bus was reset while we were working: the reply belongs to nobody */
-        ESP_LOGW(TAG, "Reply dropped (USB reset or endpoint error)");
-        vk_ccid_proto_bus_reset(&s_proto);
-        wipe_buffers();
-        taskENTER_CRITICAL(&s_lock);
-        s_state = CCID_RECEIVING;
-        bool rearm = s_open;
-        taskEXIT_CRITICAL(&s_lock);
-        if (rearm) {
-            arm_out();
-        }
+        usbd_defer_func(on_processed, NULL, false);
     }
 }
 
@@ -124,15 +181,12 @@ static bool ccid_deinit(void)
 static void ccid_reset(uint8_t rhport)
 {
     (void)rhport;
-    taskENTER_CRITICAL(&s_lock);
     s_open = false;
     s_generation++;
-    bool idle = (s_state != CCID_PROCESSING);
-    if (idle) {
+    vk_ccid_in_next(&s_in, CCID_IN_EV_RESET);   /* Time extension ticks do nothing from here on */
+    vk_piv_store_lock();    /* Also ends a BOOT wait of the command in progress */
+    if (s_state != CCID_PROCESSING) {   /* Otherwise on_processed() cleans up when it notices the new generation */
         s_state = CCID_RECEIVING;
-    }
-    taskEXIT_CRITICAL(&s_lock);
-    if (idle) { /* Otherwise vk_ccid_task cleans up when it notices the new generation */
         vk_ccid_proto_bus_reset(&s_proto);
         wipe_buffers();
     }
@@ -147,15 +201,12 @@ static uint16_t ccid_open(uint8_t rhport, tusb_desc_interface_t const *itf, uint
     uint8_t ep_out = 0, ep_in = 0;
     TU_ASSERT(usbd_open_edpt_pair(rhport, ep, 2, TUSB_XFER_BULK, &ep_out, &ep_in), 0);
 
-    taskENTER_CRITICAL(&s_lock);
     s_rhport = rhport;
     s_itf = itf->bInterfaceNumber;
     s_ep_out = ep_out;
     s_ep_in = ep_in;
     s_open = true;
-    bool idle = (s_state != CCID_PROCESSING);
-    taskEXIT_CRITICAL(&s_lock);
-    if (idle) {
+    if (s_state != CCID_PROCESSING) {
         arm_out();
     }
     return VK_CCID_DESC_LEN;
@@ -168,12 +219,14 @@ static bool ccid_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_req
         tu_u16_low(req->wIndex) != s_itf || req->bRequest != CCID_REQ_ABORT) {
         return false; /* Stall: we advertise no clock or data-rate tables */
     }
-    /* The matching PC_to_RDR_Abort is answered once the current command has finished */
+    /* The matching PC_to_RDR_Abort is answered once the current command has finished; do not wait for BOOT until then */
+    vk_piv_store_set_touch_cancel(true);
     return (stage == CONTROL_STAGE_SETUP) ? tud_control_status(rhport, req) : true;
 }
 
 static bool ccid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t len)
 {
+    (void)rhport;
     if (ep_addr == s_ep_out) {
         if (s_state != CCID_RECEIVING) {
             return true;
@@ -181,9 +234,13 @@ static bool ccid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, 
         bool ready = result == XFER_RESULT_SUCCESS && vk_ccid_proto_feed(&s_proto, s_out_pkt, len);
         vk_crypto_zeroize(s_out_pkt, sizeof(s_out_pkt));
         if (ready) {
-            taskENTER_CRITICAL(&s_lock);
+            vk_piv_store_set_touch_cancel(false);   /* Same task as reset and ABORT, so neither can be lost here */
+            s_in = (vk_ccid_in_t){ .processing = true };
+            s_cmd_generation = s_generation;
+            s_cmd_is_apdu = s_proto.rx[0] == PC_XFR_BLOCK;
+            s_cmd_slot = s_proto.rx[5];
+            s_cmd_seq = s_proto.rx[6];
             s_state = CCID_PROCESSING;
-            taskEXIT_CRITICAL(&s_lock);
             xTaskNotifyGive(s_task);
         } else {
             arm_out();
@@ -191,22 +248,22 @@ static bool ccid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, 
         return true;
     }
 
-    if (ep_addr == s_ep_in && s_state == CCID_SENDING) {
-        /* A reply that is a multiple of 64 bytes needs a ZLP so the host sees its end */
-        if (s_zlp_pending) {
-            s_zlp_pending = false;
-            if (usbd_edpt_claim(rhport, s_ep_in)) {
-                if (usbd_edpt_xfer(rhport, s_ep_in, NULL, 0, false)) {
-                    return true;
-                }
-                usbd_edpt_release(rhport, s_ep_in);
+    if (ep_addr == s_ep_in) {
+        switch (vk_ccid_in_next(&s_in, CCID_IN_EV_COMPLETE)) {
+        case CCID_IN_SEND_REPLY:
+            send_reply();
+            break;
+        case CCID_IN_SEND_ZLP:      /* A reply that is a multiple of 64 bytes needs one so the host sees its end */
+            if (!submit_in(NULL, 0)) {
+                finish_command();
             }
+            break;
+        case CCID_IN_DONE:
+            finish_command();
+            break;
+        default:
+            break;
         }
-        wipe_buffers();
-        taskENTER_CRITICAL(&s_lock);
-        s_state = CCID_RECEIVING;
-        taskEXIT_CRITICAL(&s_lock);
-        arm_out();
     }
     return true;
 }
@@ -230,11 +287,17 @@ usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count)
 
 esp_err_t vk_ccid_init(void)
 {
-    vk_ccid_proto_init(&s_proto, card_apdu, NULL);
-    /* Below vk_fido/vk_cmd (5) so card work never delays a passkey login */
-    if (xTaskCreate(vk_ccid_task, "vk_ccid", 4096, NULL, 4, &s_task) != pdPASS) {
+    const esp_timer_create_args_t timer = { .callback = wtx_timer_cb, .name = "ccid_wtx" };
+    vk_apdu_layer_init(&s_apdu, vk_piv_handle);
+    vk_piv_init(vk_piv_store_ops());
+    vk_ccid_proto_init(&s_proto, card_apdu, card_reset);
+    if (esp_timer_create(&timer, &s_wtx_timer) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, no applets)");
+    /* Below vk_fido/vk_cmd (5) so card work never delays a passkey login */
+    if (xTaskCreate(vk_ccid_task, "vk_ccid", CCID_STACK, NULL, 4, &s_task) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, PIV)");
     return ESP_OK;
 }
