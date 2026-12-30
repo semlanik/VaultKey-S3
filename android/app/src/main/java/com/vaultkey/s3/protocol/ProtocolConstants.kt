@@ -49,6 +49,8 @@ object ProtocolConstants {
     // Section 4.1: Inner Command Header
     const val INNER_HEADER_SIZE = 2
     const val BACKUP_DEFAULT_CHUNK_SIZE = 1024
+    const val PIV_CERT_CHUNK_SIZE = 1024
+    const val PIV_CERT_MAX_SIZE = 2800
 }
 
 enum class Opcode(val code: Byte) {
@@ -72,7 +74,15 @@ enum class Opcode(val code: Byte) {
     CMD_LIST_PASSKEYS(0x60),
     CMD_DELETE_PASSKEY(0x61),
     CMD_GET_FIDO_STATUS(0x62),
-    CMD_SET_FIDO_PIN(0x63);
+    CMD_SET_FIDO_PIN(0x63),
+    CMD_PIV_GET_STATUS(0x70),
+    CMD_PIV_SET_PIN(0x71),
+    CMD_PIV_GENERATE_KEY(0x72),
+    CMD_PIV_SIGN(0x73),
+    CMD_PIV_PUT_CERT(0x74),
+    CMD_PIV_GET_CERT(0x75),
+    CMD_PIV_DELETE(0x76),
+    CMD_PIV_RESET(0x77);
 
     companion object {
         fun fromByte(value: Byte): Opcode? = entries.firstOrNull { it.code == value }
@@ -98,7 +108,9 @@ enum class StatusCode(val code: Byte, val defaultMessage: String) {
 }
 
 /** Optional parts of the firmware: bits of `features` in RSP_HELLO. [bit] is the mask, for example `1 shl 0`. */
-enum class DongleFeature(val bit: Int)
+enum class DongleFeature(val bit: Int) {
+    PIV(1 shl 0)
+}
 
 enum class LockState(val wireValue: Int) {
     LOCKED(0),

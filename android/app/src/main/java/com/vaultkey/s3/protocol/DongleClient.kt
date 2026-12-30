@@ -6,6 +6,7 @@ import com.vaultkey.s3.transport.ConnectionState
 import com.vaultkey.s3.transport.DongleTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,9 +42,10 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class DongleClient(
     val transport: DongleTransport,
-    private val onSessionDesynced: ((String) -> Unit)? = null
+    private val onSessionDesynced: ((String) -> Unit)? = null,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val sessionCrypto = ClientSessionCrypto()
     private val commandMutex = Mutex()
     private val seqCounter = AtomicInteger(0)
@@ -317,6 +319,103 @@ class DongleClient(
         return ProtocolJson.fromJsonBytes(body)
     }
 
+    suspend fun pivGetStatus(): PivStatusResponse {
+        val (_, body) = sendCommandRaw(opcode = Opcode.CMD_PIV_GET_STATUS, body = ByteArray(0))
+        return ProtocolJson.fromJsonBytes(body)
+    }
+
+    /** First use only: sets the PIN (6 to 8 digits) and the PUK (8 digits). */
+    suspend fun pivSetup(newPin: String, newPuk: String): PivRetriesResponse =
+        pivSetSecrets(PivSetPinRequest(newPin = newPin, newPuk = newPuk))
+
+    suspend fun pivSetPin(masterPassword: String, newPin: String): PivRetriesResponse =
+        pivSetSecrets(PivSetPinRequest(masterPassword = masterPassword, newPin = newPin))
+
+    suspend fun pivSetPuk(masterPassword: String, newPuk: String): PivRetriesResponse =
+        pivSetSecrets(PivSetPinRequest(masterPassword = masterPassword, newPuk = newPuk))
+
+    private suspend fun pivSetSecrets(request: PivSetPinRequest): PivRetriesResponse {
+        val (_, body) = sendCommandRaw(
+            opcode = Opcode.CMD_PIV_SET_PIN,
+            body = ProtocolJson.toJsonBytes(request),
+            timeoutMs = DUAL_KDF_TIMEOUT_MS
+        )
+        return ProtocolJson.fromJsonBytes(body)
+    }
+
+    /** Returns when generation has started; poll [pivGetStatus] for the result. */
+    suspend fun pivGenerateKey(slot: PivSlot, algorithm: PivAlgorithm, touch: Boolean, overwrite: Boolean) {
+        sendCommandRaw(
+            opcode = Opcode.CMD_PIV_GENERATE_KEY,
+            body = ProtocolJson.toJsonBytes(
+                PivGenerateKeyRequest(slot.wireValue, algorithm.wireValue, touch, overwrite)
+            ),
+            timeoutMs = TOUCH_CONFIRM_TIMEOUT_MS
+        )
+    }
+
+    suspend fun pivSign(slot: PivSlot, digest: ByteArray): ByteArray {
+        val (_, body) = sendCommandRaw(
+            opcode = Opcode.CMD_PIV_SIGN,
+            body = ProtocolJson.toJsonBytes(PivSignRequest(slot.wireValue, PivBase64.encode(digest))),
+            timeoutMs = TOUCH_CONFIRM_TIMEOUT_MS
+        )
+        return PivBase64.decode(ProtocolJson.fromJsonBytes<PivSignResponse>(body).signature)
+    }
+
+    /** Uploads a DER certificate in [ProtocolConstants.PIV_CERT_CHUNK_SIZE] chunks. */
+    suspend fun pivPutCertificate(slot: PivSlot, der: ByteArray) {
+        require(der.size in 1..ProtocolConstants.PIV_CERT_MAX_SIZE) {
+            "Certificate is ${der.size} bytes; the limit is ${ProtocolConstants.PIV_CERT_MAX_SIZE}"
+        }
+        for (offset in der.indices step ProtocolConstants.PIV_CERT_CHUNK_SIZE) {
+            val end = minOf(offset + ProtocolConstants.PIV_CERT_CHUNK_SIZE, der.size)
+            sendCommandRaw(
+                opcode = Opcode.CMD_PIV_PUT_CERT,
+                body = ProtocolJson.toJsonBytes(
+                    PivPutCertRequest(slot.wireValue, offset, der.size, PivBase64.encode(der.copyOfRange(offset, end)))
+                )
+            )
+        }
+    }
+
+    suspend fun pivGetCertificate(slot: PivSlot): ByteArray {
+        val der = ByteArrayOutputStream()
+        var total = 0
+        do {
+            val (_, body) = sendCommandRaw(
+                opcode = Opcode.CMD_PIV_GET_CERT,
+                body = ProtocolJson.toJsonBytes(PivGetCertRequest(slot.wireValue, der.size()))
+            )
+            val reply = ProtocolJson.fromJsonBytes<PivGetCertResponse>(body)
+            val chunk = PivBase64.decode(reply.data)
+            if (total == 0) total = reply.total
+            // Every reply must add data and stay within the limit, so this loop always ends.
+            check(
+                reply.total == total && total in 1..ProtocolConstants.PIV_CERT_MAX_SIZE &&
+                    chunk.isNotEmpty() && der.size() + chunk.size <= total
+            ) { "Dongle sent an inconsistent certificate" }
+            der.write(chunk)
+        } while (der.size() < total)
+        return der.toByteArray()
+    }
+
+    suspend fun pivDelete(slot: PivSlot, key: Boolean, cert: Boolean) {
+        sendCommandRaw(
+            opcode = Opcode.CMD_PIV_DELETE,
+            body = ProtocolJson.toJsonBytes(PivDeleteRequest(slot.wireValue, key, cert)),
+            timeoutMs = if (key) TOUCH_CONFIRM_TIMEOUT_MS else DEFAULT_TIMEOUT_MS
+        )
+    }
+
+    suspend fun pivReset(masterPassword: String) {
+        sendCommandRaw(
+            opcode = Opcode.CMD_PIV_RESET,
+            body = ProtocolJson.toJsonBytes(PivResetRequest(masterPassword)),
+            timeoutMs = KDF_AND_TOUCH_TIMEOUT_MS
+        )
+    }
+
     suspend fun getTotp(id: Int): TotpResponse {
         val (_, body) = sendCommandRaw(
             opcode = Opcode.CMD_GET_TOTP,
@@ -556,6 +655,7 @@ class DongleClient(
         private const val KDF_TIMEOUT_MS = 15_000L
         private const val DUAL_KDF_TIMEOUT_MS = 20_000L
         private const val TOUCH_CONFIRM_TIMEOUT_MS = 15_000L
+        private const val KDF_AND_TOUCH_TIMEOUT_MS = 30_000L
         private const val DEFAULT_PAGE_SIZE = 15
         private const val MAX_PAGE_SIZE = 50
         private const val MAX_LIST_PAGES = 64

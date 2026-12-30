@@ -2,6 +2,7 @@ package com.vaultkey.s3.transport
 
 import com.vaultkey.s3.crypto.DeviceSessionCrypto
 import com.vaultkey.s3.crypto.TotpEngine
+import com.vaultkey.s3.protocol.DongleFeature
 import com.vaultkey.s3.protocol.AutoTypeRequest
 import com.vaultkey.s3.protocol.ChangeMasterPasswordRequest
 import com.vaultkey.s3.protocol.EntryIdRequest
@@ -63,7 +64,7 @@ class MockDongleTransport(
     private val simulatedTouchDelayMs: Long = 900L,
     private val simulatedCommandDelayMs: Long = 0L,
     private val emitDebugTrace: Boolean = false
-) : DongleTransport {
+) : DongleTransport, MockPivHost {
 
     private data class StoredEntry(
         val id: Int,
@@ -222,6 +223,8 @@ class MockDongleTransport(
         }
     }
 
+    private val pivCard = MockPivCard()
+
     // Simulated backup export/import buffers
     private var activeExportBlob: ByteArray? = null
     private var pendingImportExpectedSize: Int = 0
@@ -321,7 +324,48 @@ class MockDongleTransport(
             Opcode.CMD_DELETE_PASSKEY -> handleDeletePasskey(frame.seq, body)
             Opcode.CMD_GET_FIDO_STATUS -> handleGetFidoStatus(frame.seq)
             Opcode.CMD_SET_FIDO_PIN -> handleSetFidoPin(frame.seq, body)
+            Opcode.CMD_PIV_GET_STATUS,
+            Opcode.CMD_PIV_SET_PIN,
+            Opcode.CMD_PIV_GENERATE_KEY,
+            Opcode.CMD_PIV_SIGN,
+            Opcode.CMD_PIV_PUT_CERT,
+            Opcode.CMD_PIV_GET_CERT,
+            Opcode.CMD_PIV_DELETE,
+            Opcode.CMD_PIV_RESET -> {
+                val (status, rspBody) = pivCard.handle(opcode, body, this)
+                    ?: (StatusCode.ERR_INVALID_FORMAT to ByteArray(0))
+                emitResponse(frame.seq, opcodeByte, status, rspBody)
+            }
         }
+    }
+
+    override val isUnlocked: Boolean
+        get() = lockState == LockState.UNLOCKED
+
+    override fun verifyMasterPassword(password: String): Pair<StatusCode, ByteArray>? {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs < lockoutUntilEpochMs) {
+            val remaining = ((lockoutUntilEpochMs - nowMs + 999L) / 1000L).toInt()
+            return StatusCode.ERR_RATE_LIMITED to ProtocolJson.toJsonBytes(ErrorRetryBody(remaining))
+        }
+        if (password != masterPassword) {
+            failedAttempts++
+            val delaySec = when {
+                failedAttempts <= 3 -> 0
+                failedAttempts == 4 -> 5
+                failedAttempts == 5 -> 15
+                else -> 60
+            }
+            if (delaySec > 0) lockoutUntilEpochMs = nowMs + delaySec * 1000L
+            return StatusCode.ERR_BAD_PASSWORD to ProtocolJson.toJsonBytes(ErrorRetryBody(delaySec))
+        }
+        failedAttempts = 0
+        lockoutUntilEpochMs = 0L
+        return null
+    }
+
+    override suspend fun awaitSimulatedTouch() {
+        delay(simulatedTouchDelayMs)
     }
 
     private suspend fun handleHello(seq: UByte, body: ByteArray) {
@@ -336,14 +380,15 @@ class MockDongleTransport(
         )
         val (dPub, dNonce) = deviceCrypto.acceptHandshake(cPub, cNonce)
 
-        // RSP_HELLO body: D_pub (32B) + device_nonce (16B) + fw_version (3B) + lock_state (1B)
-        val rspBody = ByteArray(ProtocolConstants.X25519_KEY_SIZE + ProtocolConstants.NONCE_RANDOM_SIZE + 4)
+        // RSP_HELLO body: D_pub (32B) + device_nonce (16B) + fw_version (3B) + lock_state (1B) + features (4B LE)
+        val rspBody = ByteArray(ProtocolConstants.X25519_KEY_SIZE + ProtocolConstants.NONCE_RANDOM_SIZE + 8)
         System.arraycopy(dPub, 0, rspBody, 0, 32)
         System.arraycopy(dNonce, 0, rspBody, 32, 16)
         rspBody[48] = 1 // fw major
         rspBody[49] = 2 // fw minor
         rspBody[50] = 2 // fw patch
         rspBody[51] = lockState.wireValue.toByte()
+        rspBody[52] = DongleFeature.PIV.bit.toByte()
 
         emitResponse(seq, Opcode.CMD_HELLO.code, StatusCode.OK, rspBody, encrypted = false)
     }
