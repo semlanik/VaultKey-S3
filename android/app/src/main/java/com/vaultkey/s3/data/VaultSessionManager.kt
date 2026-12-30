@@ -11,6 +11,9 @@ import com.vaultkey.s3.protocol.DongleProtocolException
 import com.vaultkey.s3.protocol.FidoStatusResponse
 import com.vaultkey.s3.protocol.LockState
 import com.vaultkey.s3.protocol.PasskeySummary
+import com.vaultkey.s3.protocol.PivAlgorithm
+import com.vaultkey.s3.protocol.PivSlot
+import com.vaultkey.s3.protocol.PivStatusResponse
 import com.vaultkey.s3.protocol.StatusCode
 import com.vaultkey.s3.protocol.TotpResponse
 import com.vaultkey.s3.protocol.UpsertEntryRequest
@@ -46,6 +49,7 @@ data class VaultSessionSnapshot(
     val passkeys: List<PasskeySummary> = emptyList(),
     val isLoadingPasskeys: Boolean = false,
     val fidoStatus: FidoStatusResponse? = null,
+    val pivStatus: PivStatusResponse? = null,
     val waitingForBootTouch: Boolean = false,
     val lockoutRemainingSeconds: Int = 0
 ) {
@@ -56,6 +60,9 @@ data class VaultSessionSnapshot(
         get() = isConnected && lockState == LockState.UNLOCKED
 
     fun supports(feature: DongleFeature): Boolean = features and feature.bit != 0
+
+    val pivSupported: Boolean
+        get() = supports(DongleFeature.PIV)
 
     val transportType: TransportType?
         get() = (connectionState as? ConnectionState.Connected)?.transportType
@@ -126,6 +133,7 @@ class VaultSessionManager(
                             passkeys = emptyList(),
                             isLoadingPasskeys = false,
                             fidoStatus = null,
+                            pivStatus = null,
                             waitingForBootTouch = false
                         )
                     } else {
@@ -228,11 +236,7 @@ class VaultSessionManager(
             }
             resetAutoLockTimer()
         } catch (e: DongleProtocolException) {
-            if ((e.statusCode == StatusCode.ERR_BAD_PASSWORD || e.statusCode == StatusCode.ERR_RATE_LIMITED) &&
-                e.retryAfterSec > 0
-            ) {
-                startLockoutCountdown(e.retryAfterSec)
-            }
+            noteLockout(e)
             throw e
         }
     }
@@ -249,6 +253,7 @@ class VaultSessionManager(
                 isLoadingEntries = false,
                 passkeys = emptyList(),
                 isLoadingPasskeys = false,
+                pivStatus = null,
                 waitingForBootTouch = false
             )
         }
@@ -372,6 +377,58 @@ class VaultSessionManager(
         return status
     }
 
+    suspend fun refreshPivStatus(): PivStatusResponse = pivCommand { client ->
+        val status = client.pivGetStatus()
+        // A reply that arrives after lock or reconnect must not bring the old status back
+        _session.update { if (client === activeClient && it.isUnlocked) it.copy(pivStatus = status) else it }
+        status
+    }
+
+    suspend fun setupPiv(newPin: String, newPuk: String) = changePiv { it.pivSetup(newPin, newPuk) }
+
+    suspend fun setPivPin(masterPassword: String, newPin: String) = changePiv { it.pivSetPin(masterPassword, newPin) }
+
+    suspend fun setPivPuk(masterPassword: String, newPuk: String) = changePiv { it.pivSetPuk(masterPassword, newPuk) }
+
+    /** Returns when the dongle has started; [VaultSessionSnapshot.pivStatus] shows the job until it ends. */
+    suspend fun generatePivKey(slot: PivSlot, algorithm: PivAlgorithm, touch: Boolean, overwrite: Boolean) =
+        changePiv(needsTouch = true) { it.pivGenerateKey(slot, algorithm, touch, overwrite) }
+
+    suspend fun signWithPiv(slot: PivSlot, digest: ByteArray): ByteArray =
+        pivCommand(needsTouch = true) { it.pivSign(slot, digest) }
+
+    suspend fun putPivCertificate(slot: PivSlot, der: ByteArray) = changePiv { it.pivPutCertificate(slot, der) }
+
+    suspend fun getPivCertificate(slot: PivSlot): ByteArray = pivCommand { it.pivGetCertificate(slot) }
+
+    suspend fun deletePiv(slot: PivSlot, key: Boolean, cert: Boolean) =
+        changePiv(needsTouch = key) { it.pivDelete(slot, key, cert) }
+
+    suspend fun resetPiv(masterPassword: String) = changePiv(needsTouch = true) { it.pivReset(masterPassword) }
+
+    private suspend fun changePiv(needsTouch: Boolean = false, command: suspend (DongleClient) -> Unit) {
+        pivCommand(needsTouch, command)
+        refreshPivStatus()
+    }
+
+    private suspend fun <T> pivCommand(needsTouch: Boolean = false, command: suspend (DongleClient) -> T): T {
+        val client = requireClient()
+        resetAutoLockTimer()
+        if (needsTouch) {
+            _session.update { it.copy(waitingForBootTouch = true) }
+        }
+        try {
+            return command(client)
+        } catch (e: DongleProtocolException) {
+            noteLockout(e)
+            throw e
+        } finally {
+            if (needsTouch) {
+                _session.update { it.copy(waitingForBootTouch = false) }
+            }
+        }
+    }
+
     suspend fun getTotp(id: Int): TotpResponse {
         val client = requireClient()
         resetAutoLockTimer()
@@ -431,6 +488,7 @@ class VaultSessionManager(
                     isLoadingEntries = false,
                     passkeys = emptyList(),
                     isLoadingPasskeys = false,
+                    pivStatus = null,
                     waitingForBootTouch = false
                 )
             }
@@ -474,6 +532,14 @@ class VaultSessionManager(
             if (_session.value.isUnlocked) {
                 lock()
             }
+        }
+    }
+
+    private fun noteLockout(e: DongleProtocolException) {
+        if ((e.statusCode == StatusCode.ERR_BAD_PASSWORD || e.statusCode == StatusCode.ERR_RATE_LIMITED) &&
+            e.retryAfterSec > 0
+        ) {
+            startLockoutCountdown(e.retryAfterSec)
         }
     }
 
