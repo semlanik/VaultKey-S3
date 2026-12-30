@@ -70,4 +70,11 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Prefix used for BLE GAP/advertising name (e.g. VaultKey-XXXX).
 
+    config VAULTKEY_PIV_RSA_BENCH
+        bool "Time RSA-2048 key generation at boot (development only)"
+        default n
+        help
+            Generates five RSA-2048 keys at boot, logs each time and the stack
+            high-water mark, then discards them. Delays boot by minutes.
+
 endmenu

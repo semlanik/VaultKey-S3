@@ -13,6 +13,7 @@ idf_component_register(
         "src/vk_ctaphid.c"
         "src/vk_ccid_proto.c"
         "src/vk_ccid.c"
+        "src/vk_crypto_piv.c"
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_cmd_handler.c"
@@ -20,6 +21,7 @@ idf_component_register(
         "."
         "include"
     PRIV_REQUIRES
+        esp_app_format
         nvs_flash
         bt
         mbedtls

@@ -35,7 +35,9 @@ esp_err_t vk_crypto_init(void)
         return ESP_FAIL;
     }
     s_psa_initialized = true;
-    return vk_crypto_pbkdf2_self_test();
+    esp_err_t err = vk_crypto_pbkdf2_self_test();
+    vk_crypto_piv_self_test();      /* A failure disables PIV only */
+    return err;
 }
 
 void vk_crypto_zeroize(void *ptr, size_t len)
