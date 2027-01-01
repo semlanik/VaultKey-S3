@@ -1,5 +1,6 @@
 #include "vk_ccid.h"
 #include "vk_apdu.h"
+#include "vk_ccid_slot.h"
 #include "vk_crypto.h"
 #include "sdkconfig.h"
 #ifdef CONFIG_VAULTKEY_PIV
@@ -40,6 +41,10 @@ static uint8_t s_rhport = 0;
 static uint8_t s_itf = 0;
 static uint8_t s_ep_out = 0;
 static uint8_t s_ep_in = 0;
+static uint8_t s_ep_int = 0;
+static vk_ccid_slot_t s_slot;
+static int64_t s_slot_due_us = 0;
+static bool s_cmd_removed = false;  /* The card left while the vk_ccid task worked on a command */
 static vk_ccid_in_t s_in;
 static size_t s_reply_len = 0;      /* Written by the vk_ccid task before it hands over */
 static uint32_t s_cmd_generation = 0;
@@ -47,17 +52,20 @@ static bool s_cmd_is_apdu = false;
 static uint8_t s_cmd_slot = 0, s_cmd_seq = 0;
 static TaskHandle_t s_task = NULL;
 static esp_timer_handle_t s_wtx_timer = NULL;
+static esp_timer_handle_t s_slot_timer = NULL;
 
 /* Internal SRAM on purpose: PINs and imported keys will pass through these buffers */
 static vk_ccid_proto_t s_proto;
 CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_out_pkt[VK_CCID_PKT_SIZE];
 CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_wtx[VK_CCID_PKT_SIZE];
+CFG_TUD_MEM_SECTION CFG_TUD_MEM_ALIGN static uint8_t s_slot_msg[VK_CCID_INT_SIZE];
 static vk_apdu_layer_t s_apdu;
 
 /* ---- The application on the card ---- */
 
 #ifdef CONFIG_VAULTKEY_PIV
 static void app_init(void) { vk_piv_init(vk_piv_store_ops()); }
+static bool app_has_card(void) { return vk_piv_store_ops()->configured(); }
 static void app_card_reset(void) { vk_piv_card_reset(); }
 static void app_end_session(void) { vk_piv_store_lock(); }
 static void app_cancel_touch(bool cancel) { vk_piv_store_set_touch_cancel(cancel); }
@@ -65,6 +73,7 @@ static void app_cancel_touch(bool cancel) { vk_piv_store_set_touch_cancel(cancel
 #define APP_NAME    "PIV"
 #else
 static void app_init(void) { }
+static bool app_has_card(void) { return true; }
 static void app_card_reset(void) { }
 static void app_end_session(void) { }
 static void app_cancel_touch(bool cancel) { (void)cancel; }
@@ -105,16 +114,21 @@ static void wipe_buffers(void)
     vk_crypto_zeroize(s_proto.tx, sizeof(s_proto.tx));
 }
 
-static bool submit_in(uint8_t *buf, size_t len)
+static bool submit(uint8_t ep, uint8_t *buf, size_t len)
 {
-    if (!usbd_edpt_claim(s_rhport, s_ep_in)) {
+    if (!usbd_edpt_claim(s_rhport, ep)) {
         return false;
     }
-    if (!usbd_edpt_xfer(s_rhport, s_ep_in, buf, (uint16_t)len, false)) {
-        usbd_edpt_release(s_rhport, s_ep_in);
+    if (!usbd_edpt_xfer(s_rhport, ep, buf, (uint16_t)len, false)) {
+        usbd_edpt_release(s_rhport, ep);
         return false;
     }
     return true;
+}
+
+static bool submit_in(uint8_t *buf, size_t len)
+{
+    return submit(s_ep_in, buf, len);
 }
 
 /* Gives the buffers back to the receiver */
@@ -123,6 +137,8 @@ static void finish_command(void)
     wipe_buffers();
     s_in = (vk_ccid_in_t){ 0 };
     s_state = CCID_RECEIVING;
+    s_cmd_removed = false;
+    vk_ccid_proto_set_present(&s_proto, s_slot.present);
     if (s_open) {
         arm_out();
     }
@@ -169,6 +185,10 @@ static void on_processed(void *arg)
         drop_reply();       /* The bus was reset while we were working: the reply belongs to nobody */
         return;
     }
+    if (s_cmd_removed) {
+        vk_ccid_proto_set_present(&s_proto, false);
+        s_reply_len = vk_ccid_proto_fail_absent(&s_proto);
+    }
     s_state = CCID_SENDING;
     s_in.zlp_pending = (s_reply_len % VK_CCID_PKT_SIZE) == 0;
     if (vk_ccid_in_next(&s_in, CCID_IN_EV_REPLY) == CCID_IN_SEND_REPLY) {
@@ -194,6 +214,69 @@ static void vk_ccid_task(void *arg)
     }
 }
 
+/* ---- Card removal and insertion (TinyUSB task) ---- */
+
+static void restart_slot_timer(uint32_t ms)
+{
+    esp_timer_stop(s_slot_timer);
+    s_slot_due_us = esp_timer_get_time() + (int64_t)ms * 1000;
+    esp_timer_start_once(s_slot_timer, (uint64_t)ms * 1000);
+}
+
+#define ANSWER_RETRY_MS 50
+
+static void perform(vk_ccid_slot_action_t a)
+{
+    while (1) {
+        if (a.timer_ms != 0) {
+            restart_slot_timer(a.timer_ms);
+        }
+        if (!a.notify) {
+            break;
+        }
+        ESP_LOGI(TAG, "Card %s", a.notify_present ? "inserted" : "removed");
+        if (submit(s_ep_int, s_slot_msg, vk_ccid_slot_message(a.notify_present, s_slot_msg))) {
+            break;
+        }
+        a = vk_ccid_slot_sent(&s_slot);     /* This message is lost, but later ones must still go out */
+    }
+    if (s_state != CCID_PROCESSING) {
+        vk_ccid_proto_set_present(&s_proto, s_slot.present);
+    } else if (s_proto.present && !s_slot.present) {    /* The vk_ccid task uses s_proto; finish_command() catches up */
+        s_cmd_removed = true;
+        app_cancel_touch(true);
+    }
+}
+
+static void on_card_changed(void *arg)
+{
+    (void)arg;
+    perform(vk_ccid_slot_changed(&s_slot, app_has_card()));
+}
+
+static void on_slot_timer(void *arg)
+{
+    (void)arg;
+    if (!s_slot.timer_armed || esp_timer_get_time() < s_slot_due_us) {
+        return;             /* Restarted or stopped after this call was queued */
+    }
+    if (s_state != CCID_RECEIVING) {    /* The PC must get the answer, which may say that there is no card, first */
+        restart_slot_timer(ANSWER_RETRY_MS);
+        return;
+    }
+    perform(vk_ccid_slot_timer(&s_slot));
+}
+
+static void slot_timer_cb(void *arg)
+{
+    usbd_defer_func(on_slot_timer, arg, false);
+}
+
+void vk_ccid_card_changed(void)
+{
+    usbd_defer_func(on_card_changed, NULL, false);
+}
+
 /* ---- TinyUSB class driver (callbacks run in the TinyUSB task) ---- */
 
 static void ccid_init(void)
@@ -211,6 +294,8 @@ static void ccid_reset(uint8_t rhport)
     s_open = false;
     s_generation++;
     vk_ccid_in_next(&s_in, CCID_IN_EV_RESET);   /* Time extension ticks do nothing from here on */
+    vk_ccid_slot_close(&s_slot);
+    esp_timer_stop(s_slot_timer);
     app_end_session();      /* Also ends a BOOT wait of the command in progress */
     if (s_state != CCID_PROCESSING) {   /* Otherwise on_processed() cleans up when it notices the new generation */
         s_state = CCID_RECEIVING;
@@ -222,18 +307,23 @@ static void ccid_reset(uint8_t rhport)
 static uint16_t ccid_open(uint8_t rhport, tusb_desc_interface_t const *itf, uint16_t max_len)
 {
     TU_VERIFY(itf->bInterfaceClass == TUSB_CLASS_SMART_CARD, 0);
-    TU_ASSERT(max_len >= VK_CCID_DESC_LEN && itf->bNumEndpoints == 2, 0);
+    TU_ASSERT(max_len >= VK_CCID_DESC_LEN && itf->bNumEndpoints == 3, 0);
 
     uint8_t const *ep = tu_desc_next(tu_desc_next(itf)); /* Skip the CCID functional descriptor */
     uint8_t ep_out = 0, ep_in = 0;
     TU_ASSERT(usbd_open_edpt_pair(rhport, ep, 2, TUSB_XFER_BULK, &ep_out, &ep_in), 0);
+    tusb_desc_endpoint_t const *ep_int = (tusb_desc_endpoint_t const *)tu_desc_next(tu_desc_next(ep));
+    TU_ASSERT(usbd_edpt_open(rhport, ep_int), 0);
 
     s_rhport = rhport;
     s_itf = itf->bInterfaceNumber;
     s_ep_out = ep_out;
     s_ep_in = ep_in;
+    s_ep_int = ep_int->bEndpointAddress;
     s_open = true;
+    vk_ccid_slot_open(&s_slot, app_has_card());
     if (s_state != CCID_PROCESSING) {
+        vk_ccid_proto_set_present(&s_proto, s_slot.present);
         arm_out();
     }
     return VK_CCID_DESC_LEN;
@@ -267,11 +357,17 @@ static bool ccid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, 
             s_cmd_is_apdu = s_proto.rx[0] == PC_XFR_BLOCK;
             s_cmd_slot = s_proto.rx[5];
             s_cmd_seq = s_proto.rx[6];
+            s_cmd_removed = false;
             s_state = CCID_PROCESSING;
             xTaskNotifyGive(s_task);
         } else {
             arm_out();
         }
+        return true;
+    }
+
+    if (ep_addr == s_ep_int) {
+        perform(vk_ccid_slot_sent(&s_slot));
         return true;
     }
 
@@ -318,13 +414,14 @@ esp_err_t vk_ccid_init(void)
     vk_apdu_layer_init(&s_apdu, app_handle);
     app_init();
     vk_ccid_proto_init(&s_proto, card_apdu, card_reset);
-    if (esp_timer_create(&timer, &s_wtx_timer) != ESP_OK) {
+    const esp_timer_create_args_t slot_timer = { .callback = slot_timer_cb, .name = "ccid_slot" };
+    if (esp_timer_create(&timer, &s_wtx_timer) != ESP_OK || esp_timer_create(&slot_timer, &s_slot_timer) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
     /* Below vk_fido/vk_cmd (5) so card work never delays a passkey login */
     if (xTaskCreate(vk_ccid_task, "vk_ccid", CCID_STACK, NULL, 4, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, " APP_NAME ")");
+    ESP_LOGI(TAG, "CCID smart card interface ready (EP4 IN/OUT 64B, EP2 IN 8B, " APP_NAME ")");
     return ESP_OK;
 }

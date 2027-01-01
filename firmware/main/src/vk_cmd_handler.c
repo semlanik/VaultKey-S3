@@ -12,6 +12,7 @@
 #include "board_config.h"
 #ifdef CONFIG_VAULTKEY_PIV
 #include "vk_cmd_piv.h"
+#include "vk_piv_store.h"
 #endif
 
 #include "cJSON.h"
@@ -312,8 +313,15 @@ static bool vk_opcode_works_locked(uint8_t opcode)
 #ifdef CONFIG_VAULTKEY_PIV
 static uint32_t s_piv_conn_gen;     /* Connection that sent the PIV command being handled (vk_cmd task only) */
 
+#define VK_PIV_PC_WAIT_END_MS   300     /* A BOOT wait notices within 100 ms that it was cancelled */
+
 static bool vk_piv_presence(vk_transport_id_t transport)
 {
+    /* The PC may be waiting for BOOT to use the card. The app comes first: it is about to change that card. */
+    vk_piv_store_set_touch_cancel(true);
+    for (int ms = 0; vk_ux_touch_busy() && ms < VK_PIV_PC_WAIT_END_MS; ms += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     bool touched = vk_wait_for_presence(transport, s_piv_conn_gen);
     vk_refresh_led();
     return touched && vk_storage_is_unlocked_for(transport);    /* The vault may have been locked meanwhile */

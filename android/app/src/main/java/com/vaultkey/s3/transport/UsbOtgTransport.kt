@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -38,10 +39,11 @@ import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Native Android USB-OTG Vendor Bulk transport using UsbManager + UsbDeviceConnection.bulkTransfer().
+ * Native Android USB-OTG transport using UsbManager. Requests go to the Vendor Bulk OUT endpoint. Replies come from control
+ * transfers ([UsbReplyReader]), or from the Bulk IN endpoint of older firmware.
  * Targets PROTOCOL.md Section 1.2:
  * - VID 0x303A, PID 0x4005 (or any matching interface: Class 0xFF, SubClass 0x56, Protocol 0x01)
- * - 64-byte Full-Speed Bulk IN/OUT endpoints on Interface 1.
+ * - 64-byte Full-Speed Bulk endpoints on Interface 1.
  */
 class UsbOtgTransport(
     private val context: Context,
@@ -69,9 +71,11 @@ class UsbOtgTransport(
     private var usbDevice: UsbDevice? = null
     private var usbInterface: UsbInterface? = null
     private var usbConnection: UsbDeviceConnection? = null
-    private var bulkInEndpoint: UsbEndpoint? = null
     private var bulkOutEndpoint: UsbEndpoint? = null
     private var readerJob: Job? = null
+
+    @Volatile
+    private var awaitingReply = false
     private var detachReceiverRegistered = false
     private var negotiatedPacketSize: Int = ProtocolConstants.USB_BULK_MAX_PACKET_SIZE
     private val lastTxBytes = AtomicInteger(0)
@@ -122,8 +126,8 @@ class UsbOtgTransport(
                     }
                 }
             }
-            if (epIn == null || epOut == null) {
-                throw IllegalStateException("Vendor Bulk IN/OUT endpoints missing on interface")
+            if (epOut == null) {
+                throw IllegalStateException("Vendor Bulk OUT endpoint missing on interface")
             }
 
             val conn = usbManager.openDevice(device)
@@ -137,12 +141,20 @@ class UsbOtgTransport(
             usbDevice = device
             usbInterface = vendorInterface
             usbConnection = conn
-            bulkInEndpoint = epIn
             bulkOutEndpoint = epOut
             reassembler.reset()
 
             registerDetachReceiver()
-            startReaderLoop(conn, epIn)
+            if (epIn != null) {
+                startReaderLoop(conn, epIn, device.deviceId)
+            } else {
+                val replies = UsbReplyReader { dropUnread, buffer -> conn.readReply(vendorInterface.id, dropUnread, buffer) }
+                // Before the first request is sent, or this could discard its reply
+                if (!withContext(Dispatchers.IO) { replies.dropUnread() }) {
+                    throw IllegalStateException("The dongle does not answer over USB")
+                }
+                startReplyLoop(replies, device.deviceId)
+            }
 
             val packetSize = epOut.maxPacketSize.takeIf { it > 0 }
                 ?: ProtocolConstants.USB_BULK_MAX_PACKET_SIZE
@@ -175,6 +187,7 @@ class UsbOtgTransport(
         val chunks = FrameCodec.chunk(encoded, chunkSize)
 
         writeMutex.withLock {
+            awaitingReply = true
             withContext(Dispatchers.IO) {
                 for (chunk in chunks) {
                     val transferred = conn.bulkTransfer(epOut, chunk, chunk.size, WRITE_TIMEOUT_MS)
@@ -207,7 +220,7 @@ class UsbOtgTransport(
         )
     }
 
-    private fun startReaderLoop(conn: UsbDeviceConnection, epIn: UsbEndpoint) {
+    private fun startReaderLoop(conn: UsbDeviceConnection, epIn: UsbEndpoint, deviceId: Int) {
         val packetSize = epIn.maxPacketSize.takeIf { it > 0 }
             ?: ProtocolConstants.USB_BULK_MAX_PACKET_SIZE
         val readBuffer = ByteArray(packetSize)
@@ -215,24 +228,61 @@ class UsbOtgTransport(
         readerJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 val readCount = conn.bulkTransfer(epIn, readBuffer, readBuffer.size, READ_TIMEOUT_MS)
+                if (!isActive) break    // Closed meanwhile: the state below may belong to the next connection
                 if (readCount > 0) {
-                    lastRxChunks.incrementAndGet()
-                    lastRxRawBytes.addAndGet(readCount)
-                    val slice = readBuffer.copyOf(readCount)
-                    val frames = reassembler.feed(slice)
-                    for (frame in frames) {
-                        _incomingFrames.emit(frame)
-                    }
-                } else if (readCount < 0) {
-                    // Timeout (-1) is normal on bulkTransfer when idle; verify device still attached
-                    val stillAttached = usbManager.deviceList.values.any { it.deviceId == usbDevice?.deviceId }
-                    if (!stillAttached) {
-                        _connectionState.value = ConnectionState.Disconnected
-                        break
-                    }
+                    onBytesReceived(readBuffer.copyOf(readCount))
+                } else if (readCount < 0 && !checkStillAttached(deviceId)) {
+                    // Timeout (-1) is normal on bulkTransfer when idle
+                    break
                 }
             }
         }
+    }
+
+    private fun startReplyLoop(replies: UsbReplyReader, deviceId: Int) {
+        readerJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val bytes = replies.poll()
+                if (!isActive) break
+                if (bytes == null && !checkStillAttached(deviceId)) {
+                    break
+                }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    onBytesReceived(bytes)
+                }
+                if (!replies.moreWaiting) {
+                    delay(if (awaitingReply) REPLY_POLL_MS else IDLE_POLL_MS)
+                }
+            }
+        }
+    }
+
+    private fun UsbDeviceConnection.readReply(interfaceId: Int, dropUnread: Boolean, buffer: ByteArray): Int =
+        controlTransfer(
+            UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_VENDOR or USB_RECIPIENT_INTERFACE,
+            REQUEST_READ_REPLY,
+            if (dropUnread) 1 else 0,
+            interfaceId,
+            buffer,
+            buffer.size,
+            READ_TIMEOUT_MS
+        )
+
+    private suspend fun onBytesReceived(bytes: ByteArray) {
+        lastRxChunks.incrementAndGet()
+        lastRxRawBytes.addAndGet(bytes.size)
+        for (frame in reassembler.feed(bytes)) {
+            awaitingReply = false
+            _incomingFrames.emit(frame)
+        }
+    }
+
+    private fun checkStillAttached(deviceId: Int): Boolean {
+        val attached = usbManager.deviceList.values.any { it.deviceId == deviceId }
+        if (!attached) {
+            _connectionState.value = ConnectionState.Disconnected
+        }
+        return attached
     }
 
     private suspend fun requestUsbPermission(device: UsbDevice): Boolean {
@@ -301,13 +351,17 @@ class UsbOtgTransport(
         usbConnection = null
         usbInterface = null
         usbDevice = null
-        bulkInEndpoint = null
         bulkOutEndpoint = null
+        awaitingReply = false
         reassembler.reset()
     }
 
     companion object {
         private const val READ_TIMEOUT_MS = 250
+        private const val REPLY_POLL_MS = 5L
+        private const val IDLE_POLL_MS = 50L
+        private const val USB_RECIPIENT_INTERFACE = 0x01
+        private const val REQUEST_READ_REPLY = 0x01
         private const val WRITE_TIMEOUT_MS = 2000
         private const val PERMISSION_TIMEOUT_MS = 30_000L
 

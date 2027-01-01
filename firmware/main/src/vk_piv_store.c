@@ -22,6 +22,8 @@ static const char *TAG = "vk_piv_store";
 vk_piv_store_t vk_piv_st;
 #define st vk_piv_st
 
+static void (*s_changed_cb)(void);
+
 bool vk_piv_enter(void)
 {
     if (!st.mutex || !vk_crypto_piv_ok()) {
@@ -124,6 +126,19 @@ void vk_piv_end_session_locked(void)
     }
 }
 
+void vk_piv_card_changed_locked(void)
+{
+    st.card_generation++;
+    vk_piv_end_session_locked();
+}
+
+void vk_piv_report_change(void)
+{
+    if (s_changed_cb) {
+        s_changed_cb();
+    }
+}
+
 void vk_piv_touch_activity_locked(void)
 {
     st.last_activity_us = esp_timer_get_time();
@@ -180,6 +195,13 @@ void vk_piv_store_set_touch_cancel(bool cancel)
 /* ---- PIV_KEY wraps ---- */
 
 static const char *const WRAP_LABEL[VK_PIV_WRAP_COUNT] = { "VKPIV-VEK-v1", "VKPIV-PIN-v1", "VKPIV-PUK-v1" };
+
+/* RFC 9562 version and variant bits */
+static void make_uuid_v4(uint8_t id[16])
+{
+    id[6] = (uint8_t)((id[6] & 0x0F) | 0x40);
+    id[8] = (uint8_t)((id[8] & 0x3F) | 0x80);
+}
 
 typedef struct { char label[12]; uint8_t guid[VK_PIV_GUID_LEN]; } wrap_aad_t;
 
@@ -240,6 +262,7 @@ static bool commit_wrap_locked(vk_piv_wrap_id_t id, const vk_piv_wrap_t *w)
     }
     st.meta = m;
     st.meta_generation++;
+    st.wrap_generation[id]++;
     return true;
 }
 
@@ -247,10 +270,12 @@ static bool commit_wrap_locked(vk_piv_wrap_id_t id, const vk_piv_wrap_t *w)
 
 /*
  * Common part of every PIN or PUK check. Spends one try on flash before the secret is looked at, then opens the wrap without the
- * mutex. On OK the caller owns *key and must confirm *generation and *epoch before it commits anything.
+ * mutex. On OK the caller owns *key and must confirm the snapshot before it commits anything.
  */
+typedef struct { vk_piv_meta_t meta; uint32_t card, wrap, epoch; } snapshot_t;
+
 static vk_piv_res_t check_secret(vk_piv_wrap_id_t id, const uint8_t secret8[8], bool wrong_ends_session, uint8_t *retries,
-                                 uint8_t key[VK_PIV_KEY_LEN], vk_piv_meta_t *m, uint32_t *generation, uint32_t *epoch)
+                                 uint8_t key[VK_PIV_KEY_LEN], snapshot_t *snap)
 {
     *retries = 0;
     if (!vk_piv_enter()) {
@@ -269,15 +294,13 @@ static vk_piv_res_t check_secret(vk_piv_wrap_id_t id, const uint8_t secret8[8], 
         vk_piv_leave();
         return VK_PIV_FAIL;
     }
-    *m = st.meta;
-    *generation = st.meta_generation;
-    *epoch = st.session_epoch;
+    *snap = (snapshot_t){ st.meta, st.card_generation, st.wrap_generation[id], st.session_epoch };
     vk_piv_leave();
 
     uint8_t kek[32];
     esp_err_t err = ESP_FAIL;
-    if (derive_kek(secret8, m->wrap[id].salt, m->kdf_iters, kek)) {
-        err = open_wrap(id, kek, m, key);
+    if (derive_kek(secret8, snap->meta.wrap[id].salt, snap->meta.kdf_iters, kek)) {
+        err = open_wrap(id, kek, &snap->meta, key);
     }
     vk_crypto_zeroize(kek, sizeof(kek));
     if (err == ESP_OK) {
@@ -294,19 +317,27 @@ static vk_piv_res_t check_secret(vk_piv_wrap_id_t id, const uint8_t secret8[8], 
     return err == ESP_ERR_INVALID_RESPONSE ? VK_PIV_BAD_SECRET : VK_PIV_FAIL;
 }
 
+/* A correct secret whose operation was overtaken gets its try back, unless that secret was replaced: it might be the last one */
+static void return_try_locked(vk_piv_wrap_id_t id, const snapshot_t *snap)
+{
+    if (st.configured && snap->wrap == st.wrap_generation[id]) {
+        save_counter_locked(id, (uint8_t)(st.retries[id] + 1));
+    }
+}
+
 static vk_piv_res_t store_verify_pin(const uint8_t pin8[8], uint8_t *retries)
 {
     uint8_t key[VK_PIV_KEY_LEN];
-    vk_piv_meta_t m;
-    uint32_t gen, epoch;
-    vk_piv_res_t r = check_secret(VK_PIV_WRAP_PIN, pin8, true, retries, key, &m, &gen, &epoch);
+    snapshot_t snap;
+    vk_piv_res_t r = check_secret(VK_PIV_WRAP_PIN, pin8, true, retries, key, &snap);
     if (r != VK_PIV_OK) {
         return r;
     }
     if (!vk_piv_enter()) {
         r = VK_PIV_FAIL;
     } else {
-        if (gen != st.meta_generation || epoch != st.session_epoch) {
+        if (snap.card != st.card_generation || snap.epoch != st.session_epoch) {
+            return_try_locked(VK_PIV_WRAP_PIN, &snap);
             r = VK_PIV_BUSY;
         } else if (!save_counter_locked(VK_PIV_WRAP_PIN, VK_PIV_PIN_TRIES)) {
             vk_piv_end_session_locked();
@@ -328,18 +359,18 @@ static vk_piv_res_t replace_secret(vk_piv_wrap_id_t with, const uint8_t old8[8],
     bool pin_change = with == VK_PIV_WRAP_PIN;
     bool puk_change = with == VK_PIV_WRAP_PUK && target == VK_PIV_WRAP_PUK;
     uint8_t key[VK_PIV_KEY_LEN];
-    vk_piv_meta_t m;
-    uint32_t gen, epoch;
-    vk_piv_res_t r = check_secret(with, old8, !puk_change, retries, key, &m, &gen, &epoch);
+    snapshot_t snap;
+    vk_piv_res_t r = check_secret(with, old8, !puk_change, retries, key, &snap);
     if (r != VK_PIV_OK) {
         return r;
     }
     vk_piv_wrap_t w;
-    if (!seal_secret(target, new8, m.kdf_iters, m.guid, key, &w) || !vk_piv_enter()) {
+    if (!seal_secret(target, new8, snap.meta.kdf_iters, snap.meta.guid, key, &w) || !vk_piv_enter()) {
         vk_crypto_zeroize(key, sizeof(key));
         return VK_PIV_FAIL;
     }
-    if (gen != st.meta_generation || (pin_change && epoch != st.session_epoch)) {
+    if (snap.card != st.card_generation || (pin_change && snap.epoch != st.session_epoch)) {
+        return_try_locked(with, &snap);
         r = VK_PIV_BUSY;
     } else if (!commit_wrap_locked(target, &w) || !save_counter_locked(with, max_tries(with)) ||
                !save_counter_locked(target, max_tries(target))) {
@@ -424,17 +455,39 @@ static vk_piv_res_t store_slot_alg(uint8_t slot, uint8_t *alg)
     return present ? VK_PIV_OK : VK_PIV_NOT_FOUND;
 }
 
+/* The ID follows the contents: a PC caches certificates by it, so a card with other contents must look like another card */
+static bool card_id_locked(uint8_t out16[16])
+{
+    typedef struct { uint8_t alg, has_cert, pub[VK_PIV_PUB_MAX], cert_hash[32]; } slot_id_t;
+    static struct { uint8_t guid[VK_PIV_GUID_LEN]; slot_id_t slots[VK_PIV_SLOT_COUNT]; } id;     /* Bytes only: no padding */
+    uint8_t hash[32];
+    memset(&id, 0, sizeof(id));
+    memcpy(id.guid, st.meta.guid, sizeof(id.guid));
+    for (size_t i = 0; i < VK_PIV_SLOT_COUNT; i++) {
+        const vk_piv_slot_state_t *s = &st.slots[i];
+        id.slots[i].alg = s->info.alg;
+        memcpy(id.slots[i].pub, s->pub, s->pub_len);
+        if (s->info.has_cert) {
+            id.slots[i].has_cert = 1;
+            memcpy(id.slots[i].cert_hash, s->cert_hash, sizeof(s->cert_hash));
+        }
+    }
+    if (vk_crypto_sha256((const uint8_t *)&id, sizeof(id), hash) != ESP_OK) {
+        return false;
+    }
+    memcpy(out16, hash, VK_PIV_GUID_LEN);
+    make_uuid_v4(out16);
+    return true;
+}
+
 static vk_piv_res_t store_guid(uint8_t out16[16])
 {
     if (!vk_piv_enter()) {
         return VK_PIV_FAIL;
     }
-    bool ok = st.configured;
-    if (ok) {
-        memcpy(out16, st.meta.guid, VK_PIV_GUID_LEN);
-    }
+    vk_piv_res_t r = !st.configured ? VK_PIV_NOT_READY : card_id_locked(out16) ? VK_PIV_OK : VK_PIV_FAIL;
     vk_piv_leave();
-    return ok ? VK_PIV_OK : VK_PIV_NOT_READY;
+    return r;
 }
 
 static const vk_piv_ops_t s_ops = {
@@ -493,7 +546,10 @@ static void erase_all_locked(void)
     vk_crypto_zeroize(&st.meta, sizeof(st.meta));
     st.configured = false;
     st.meta_generation++;
-    vk_piv_end_session_locked();
+    for (size_t i = 0; i < VK_PIV_WRAP_COUNT; i++) {
+        st.wrap_generation[i]++;
+    }
+    vk_piv_card_changed_locked();
 }
 
 bool vk_piv_store_has_space(void)
@@ -520,8 +576,7 @@ vk_piv_res_t vk_piv_store_setup(const uint8_t vek[VK_VEK_LEN], const uint8_t pin
     vk_piv_meta_t m = { .version = META_VERSION, .kdf_iters = KDF_ITERS };
     memcpy(m.magic, META_MAGIC, sizeof(m.magic));
     vk_crypto_random(m.guid, sizeof(m.guid));
-    m.guid[6] = (uint8_t)((m.guid[6] & 0x0F) | 0x40);      /* RFC 9562 version 4 UUID */
-    m.guid[8] = (uint8_t)((m.guid[8] & 0x3F) | 0x80);
+    make_uuid_v4(m.guid);
     vk_crypto_random(key, sizeof(key));
     bool ok = seal(VK_PIV_WRAP_VEK, vek, m.guid, key, &m.wrap[VK_PIV_WRAP_VEK]) &&
               seal_secret(VK_PIV_WRAP_PIN, pin8, m.kdf_iters, m.guid, key, &m.wrap[VK_PIV_WRAP_PIN]) &&
@@ -544,6 +599,9 @@ vk_piv_res_t vk_piv_store_setup(const uint8_t vek[VK_VEK_LEN], const uint8_t pin
         }
     }
     vk_piv_leave();
+    if (r == VK_PIV_OK) {
+        vk_piv_report_change();
+    }
     return r;
 }
 
@@ -567,15 +625,22 @@ static vk_piv_res_t admin_set_secret(const uint8_t vek[VK_VEK_LEN], vk_piv_wrap_
     if (!ok || !vk_piv_enter()) {
         return VK_PIV_FAIL;
     }
+    bool committed = false;
     if (gen != st.meta_generation) {
         r = VK_PIV_BUSY;
-    } else if (!commit_wrap_locked(id, &w) || !save_counter_locked(id, max_tries(id))) {
-        r = VK_PIV_FAIL;
+    } else {
+        committed = commit_wrap_locked(id, &w);
+        r = committed && save_counter_locked(id, max_tries(id)) ? VK_PIV_OK : VK_PIV_FAIL;
     }
-    if (id == VK_PIV_WRAP_PIN) {
+    if (committed) {
+        vk_piv_card_changed_locked();
+    } else if (id == VK_PIV_WRAP_PIN) {
         vk_piv_end_session_locked();
     }
     vk_piv_leave();
+    if (committed) {
+        vk_piv_report_change();
+    }
     return r;
 }
 
@@ -602,7 +667,13 @@ vk_piv_res_t vk_piv_store_reset(void)
     bool gone = access(VK_PIV_META_PATH, F_OK) != 0;
     vk_piv_leave();
     st.touch_cancel = true;
+    vk_piv_report_change();
     return gone ? VK_PIV_OK : VK_PIV_FAIL;
+}
+
+void vk_piv_store_set_changed_cb(void (*cb)(void))
+{
+    s_changed_cb = cb;
 }
 
 esp_err_t vk_piv_store_init(void)

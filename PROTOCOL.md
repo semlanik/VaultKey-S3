@@ -24,17 +24,29 @@ The protocol runs identically over **BLE GATT** and **USB-OTG Vendor Bulk**. Bot
 ### 1.2 USB-OTG Composite Device (TinyUSB)
 To stay safely within the ESP32-S3 DWC2 limit (**5 active IN endpoints / 5 TX FIFOs**, including EP0), the firmware uses **all 5 IN endpoints** (EP0 plus the 4 below) when it is built with the optional smart card, so no further IN endpoint can be added:
 1. **Interface 0 — USB HID Keyboard (PC Auto-Type):** `1 IN` endpoint (EP1 IN, 8-byte boot keyboard report).
-2. **Interface 1 — USB Vendor Bulk (Phone Companion):** `1 IN + 1 OUT` endpoints (EP2 IN, EP2 OUT, 64-byte Full-Speed Bulk).
+2. **Interface 1 — USB Vendor (Phone Companion):** `1 OUT` endpoint (EP2 OUT, 64-byte Full-Speed Bulk) for requests; replies are read with control transfers.
    - `bInterfaceClass = 0xFF` (Vendor Specific)
    - `bInterfaceSubClass = 0x56` (`'V'`)
    - `bInterfaceProtocol = 0x01`
-   - Android connects natively via `UsbManager` + `UsbDeviceConnection.bulkTransfer()` (no `usb-serial-for-android` required).
+   - **Reading replies:** control request `bmRequestType = 0xC1`, `bRequest = 0x01`, `wIndex = 1` (interface), `wLength` 2 to 512. The answer is the number of bytes that still wait after it (2 bytes), then up to `wLength - 2` bytes of the frame stream. The host polls. `wValue = 1` first discards replies that were not read: send it once after connecting, before the first request; otherwise `wValue = 0`.
+   - Firmware with `bcdDevice` below `0x0130` has a Bulk IN endpoint (EP2 IN) for replies instead, and no control request. The app supports both. App versions that only know the Bulk IN endpoint cannot use USB with newer firmware; BLE is not affected.
+   - Android connects natively via `UsbManager` + `UsbDeviceConnection` (no `usb-serial-for-android` required).
 3. **Interface 2 — USB FIDO2 CTAPHID:** `1 IN + 1 OUT` endpoints (`EP3 IN 0x83`, `EP3 OUT 0x03`, 64-byte Interrupt, `HID Usage Page 0xF1D0`, `Usage 0x01`, `CONFIG_TINYUSB_HID_COUNT=2`).
    - Supports CTAPHID (`INIT`, `PING`, `CBOR`, `CANCEL`, `WINK`, `LOCK`, `ERROR`, `KEEPALIVE` with `PROCESSING=1` / `UPNEEDED=2` every 100 ms).
    - Supports CTAP2.0 Discoverable Credentials (Passkeys, `ES256` / COSE `-7`, `fmt: "none"`), `authenticatorGetInfo (0x04)`, `authenticatorClientPIN (0x06)` PIN Protocol v1 (16-byte `pinToken`, NVS retry counter, max 8), `authenticatorMakeCredential (0x01)`, `authenticatorGetAssertion (0x02)`, `authenticatorGetNextAssertion (0x08)`, and boot-window `authenticatorReset (0x07)` (10 s after `ESP_RST_POWERON` power-on + physical `BOOT` press, preserves password vault; non-power-on resets keep the per-boot consecutive PIN fail limit). Assertions fail with `CTAP2_ERR_PROCESSING` if sign counter persistence fails.
    - Private keys are stored encrypted at rest in LittleFS `/vault/passkeys.bin` using 256-bit `FIDO_KEY` (`AES-256-GCM`). `/vault/fido_meta.bin` wraps `FIDO_KEY` with `VEK` and (when `clientPin` is set) with `PBKDF2-HMAC-SHA256(LEFT(SHA-256(pin), 16), salt, 100000)` for standalone PC Passkey logins without the phone. Both discoverable (`rk: true`) and non-discoverable (`rk: false` / omitted) credentials are persisted encrypted in `/vault/passkeys.bin` with a `"discoverable"` flag so desktop security keys remain visible, manageable, and backed up (`allowList` and empty-`allowList` Passkey logins both match stored credentials for that `rp_id_hash`, emitting `0x04: user` for empty-`allowList` or discoverable assertions). Legacy 92-byte AES-256-GCM wrapped non-discoverable credential IDs remain accepted on lookup/exclude.
-4. **Interface 3 — USB CCID Smart Card (optional, not in the default build):** `1 IN + 1 OUT` endpoints (`EP4 IN 0x84`, `EP4 OUT 0x04`, 64-byte Bulk, `bInterfaceClass = 0x0B`). The optional interrupt IN endpoint is omitted because no TX FIFO is left.
-   - One slot with an always-present virtual `T=1` card, short + extended APDU level exchange, `dwMaxCCIDMessageLength = 3072`.
+4. **Interface 3 — USB CCID Smart Card (optional, not in the default build):** `2 IN + 1 OUT` endpoints (`EP4 IN 0x84`, `EP4 OUT 0x04`, 64-byte Bulk; `EP2 IN 0x82`, 8-byte Interrupt; `bInterfaceClass = 0x0B`).
+   - The slot is empty until PIV is set up. Changes made in the app look like a card that is removed or inserted. The reader reports them on the interrupt endpoint with `RDR_to_PC_NotifySlotChange` (`50 02` removed, `50 03` inserted), because Windows does not poll the slot:
+
+     | Change | Messages |
+     | :--- | :--- |
+     | PIV erased | `50 02` |
+     | PIV set up | `50 03` |
+     | Key generated, replaced or deleted; certificate stored or deleted | `50 02`, at least 300 ms later `50 03`. The card ID (GUID in CHUID and CCC) is different. |
+     | PIN or PUK changed in the app | `50 02`, at least 300 ms later `50 03`. Same card ID. |
+
+     A card command that is running at that moment fails with "no card", and its PIN or PUK change is not stored. PIN and PUK operations by the PC are not reported.
+   - One slot with a virtual `T=1` card, short + extended APDU level exchange, `dwMaxCCIDMessageLength = 3072`.
    - One applet: PIV (NIST SP 800-73), AID `A0 00 00 03 08 00 00 10 00 01 00`, with key slots `9A`, `9C` and `9D` (P-256, P-384, RSA-2048). Card commands: `SELECT`, `GET DATA`, `VERIFY`, `CHANGE REFERENCE DATA`, `RESET RETRY COUNTER`, `GENERAL AUTHENTICATE`, `GET RESPONSE`, with command and response chaining. `PUT DATA` and `GENERATE ASYMMETRIC KEY PAIR` return `6982`: keys and certificates are managed only through opcodes `0x70`–`0x77`.
    - PIN 6 to 8 digits (5 tries), PUK 8 digits (3 tries). `9A` and `9D` need the PIN once per card session, `9C` once per signature. Keys generated with `touch` also need a `BOOT` press (15 s) for each use.
    - While a command runs, the reader sends a CCID time extension every second.

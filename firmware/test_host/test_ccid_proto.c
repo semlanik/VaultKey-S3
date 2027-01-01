@@ -123,8 +123,42 @@ static void test_bus_reset_drops_partial(void)
     CHECK(xfer(0x65, 0, 2, 0, 0, 0, 0) == 10 && p.tx[6] == 2 && p.tx[7] == 0x01);
 }
 
+static void test_absent(void)
+{
+    setup();
+    xfer(0x62, 0, 1, 0, 0, 0, 0);
+    vk_ccid_proto_set_present(&p, false);
+    CHECK(!p.powered && s_resets == 2); /* power on, then leaving the slot */
+    CHECK(xfer(0x65, 0, 2, 0, 0, 0, 0) == 10 && p.tx[0] == 0x81 && p.tx[7] == 0x02 && p.tx[8] == 0);
+    CHECK(xfer(0x62, 0, 3, 0, 0, 0, 0) == 10 && p.tx[0] == 0x80 && p.tx[7] == 0x42 && p.tx[8] == 0xFE);
+    CHECK(s_resets == 2 && !p.powered);
+    CHECK(xfer(0x6F, 0, 4, 0, 0, 5, 5) == 10 && p.tx[7] == 0x42 && p.tx[8] == 0xFE && s_apdu_len == 0);
+    vk_ccid_proto_set_present(&p, true);
+    xfer(0x65, 0, 5, 0, 0, 0, 0);
+    CHECK(p.tx[7] == 0x01); /* a new card starts without power */
+    CHECK(xfer(0x62, 0, 6, 0, 0, 0, 0) > 10 && p.tx[7] == 0);
+}
+
+static void test_fail_absent(void)
+{
+    setup();
+    xfer(0x62, 0, 1, 0, 0, 0, 0);
+    s_rsp_len = 300;
+    CHECK(xfer(0x6F, 0, 7, 0, 0, 5, 5) == 310);
+    CHECK(vk_ccid_proto_fail_absent(&p) == 10);
+    const uint8_t want[10] = { 0x80, 0, 0, 0, 0, 0, 7, 0x42, 0xFE, 0 };
+    CHECK(memcmp(p.tx, want, sizeof(want)) == 0);
+    for (size_t i = 10; i < 310; i++) CHECK(p.tx[i] == 0);
+    xfer(0x65, 0, 8, 0, 0, 0, 0);
+    CHECK(vk_ccid_proto_fail_absent(&p) == 10 && p.tx[0] == 0x81 && p.tx[7] == 0x02 && p.tx[8] == 0);
+    xfer(0x6C, 0, 9, 0, 0, 0, 0);
+    CHECK(p.tx[9] == 1 && vk_ccid_proto_fail_absent(&p) == 10 && p.tx[7] == 0x02 && p.tx[9] == 0);
+}
+
 int main(void)
 {
+    test_absent();
+    test_fail_absent();
     test_power_and_atr();
     test_apdu();
     test_malformed();

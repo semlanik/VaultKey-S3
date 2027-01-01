@@ -62,7 +62,7 @@ The app learns this when it connects and offers the smart card only if the firmw
 ## Security & USB Composite Summary
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
 - **Vault at Rest:** Hardware-midstate `PBKDF2-HMAC-SHA256` (100,000 iterations) wraps a random 256-bit `VEK` in internal SRAM (zeroized on lock, timeout, disconnect, or 3 s `BOOT` hold). Up to 256 encrypted logins and 64 discoverable Passkeys.
-- **USB Composite Endpoints:** `EP0` (Control) + `EP1 IN` (Boot HID Keyboard) + `EP2 IN/OUT` (Vendor Bulk `0xFF/0x56/0x01`) + `EP3 IN/OUT` (FIDO2 CTAPHID `0xF1D0`, 64-byte Interrupt) + `EP4 IN/OUT` (CCID smart card, 64-byte Bulk, PIV; optional).
+- **USB Composite Endpoints:** `EP0` (Control) + `EP1 IN` (Boot HID Keyboard) + `EP2 OUT` (Vendor Bulk `0xFF/0x56/0x01`, replies over `EP0`) + `EP3 IN/OUT` (FIDO2 CTAPHID `0xF1D0`, 64-byte Interrupt) + `EP4 IN/OUT` (CCID smart card, 64-byte Bulk, PIV; optional) + `EP2 IN` (CCID card removal and insertion, 8-byte Interrupt).
 
 ## Smart Card (CCID) on Linux
 `libccid` only accepts readers listed in its `Info.plist`, so add VID `0x303A`, PID `0x4005` and a friendly name at the same position of `ifdVendorID`, `ifdProductID` and `ifdFriendlyName`, restart `pcscd`, then run `pcsc_scan`. Package updates overwrite that file.

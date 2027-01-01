@@ -2,6 +2,7 @@
 #include "vk_ctaphid.h"
 #include "vk_hid_keyboard.h"
 #include "vk_protocol.h"
+#include "vk_usb_reply.h"
 #include "board_config.h"
 #ifdef CONFIG_VAULTKEY_CCID
 #include "vk_ccid.h"
@@ -31,10 +32,11 @@ static char s_serial_str[17] = "000000000000";
  * Interface & Endpoint Allocation (ESP32-S3 DWC2 max 5 active IN EPs / 5 TX FIFOs):
  * - EP0 IN/OUT: Control (1st IN FIFO)
  * - Interface 0 (HID Keyboard):     EP1 IN (0x81)                  -> 2nd IN FIFO
- * - Interface 1 (Vendor Bulk):      EP2 OUT (0x02), EP2 IN (0x82)  -> 3rd IN FIFO
- * - Interface 2 (FIDO2 CTAPHID):    EP3 OUT (0x03), EP3 IN (0x83)  -> 4th IN FIFO
- * - Interface 3 (CCID smart card):  EP4 OUT (0x04), EP4 IN (0x84)  -> 5th IN FIFO
- * All 5 IN FIFOs are now used, so CCID omits its optional interrupt IN endpoint.
+ * - Interface 1 (Vendor Bulk):      EP2 OUT (0x02); the phone reads replies with control requests on EP0
+ * - Interface 2 (FIDO2 CTAPHID):    EP3 OUT (0x03), EP3 IN (0x83)  -> 3rd IN FIFO
+ * - Interface 3 (CCID smart card):  EP4 OUT (0x04), EP4 IN (0x84)  -> 4th IN FIFO
+ *                                   EP2 IN (0x82), interrupt       -> 5th IN FIFO
+ * Windows never asks for the slot state itself, so CCID needs the interrupt endpoint to report card removal.
  * Interface 3 exists only with CONFIG_VAULTKEY_CCID.
  */
 enum {
@@ -52,11 +54,14 @@ enum {
 
 #define EPNUM_HID_IN        0x81
 #define EPNUM_VENDOR_OUT    0x02
-#define EPNUM_VENDOR_IN     0x82
 #define EPNUM_FIDO2_OUT     0x03
 #define EPNUM_FIDO2_IN      0x83
 #define EPNUM_CCID_OUT      0x04
 #define EPNUM_CCID_IN       0x84
+#define EPNUM_CCID_INT      0x82
+
+#define VENDOR_REQ_READ     0x01    /* bRequest: read waiting replies; wValue 1 drops older ones first */
+#define VENDOR_READ_MAX     512
 
 enum {
     STRID_LANGID = 0,
@@ -81,9 +86,9 @@ static const uint8_t s_hid_fido_report_desc[] = {
 
 /* One revision per interface set: Windows caches descriptors per revision */
 #ifdef CONFIG_VAULTKEY_CCID
-#define VK_USB_BCD_DEVICE       0x0120
+#define VK_USB_BCD_DEVICE       0x0130
 #else
-#define VK_USB_BCD_DEVICE       0x0110
+#define VK_USB_BCD_DEVICE       0x0131
 #endif
 
 static const tusb_desc_device_t s_device_desc = {
@@ -116,7 +121,7 @@ static const char *s_string_desc[] = {
 #endif
 };
 
-#define VK_VENDOR_RAW_DESC_LEN  23
+#define VK_VENDOR_RAW_DESC_LEN  16
 #ifdef CONFIG_VAULTKEY_CCID
 #define VK_CCID_LEN             VK_CCID_DESC_LEN
 #else
@@ -132,15 +137,11 @@ static const uint8_t s_config_desc[] = {
                        sizeof(s_hid_kbd_report_desc), EPNUM_HID_IN, 8, 5),
 
     /* Interface 1: Vendor Bulk (Class 0xFF, SubClass 0x56, Protocol 0x01) */
-    9, TUSB_DESC_INTERFACE, ITF_NUM_VENDOR, 0, 2,
+    9, TUSB_DESC_INTERFACE, ITF_NUM_VENDOR, 0, 1,
     VK_USB_VENDOR_CLASS, VK_USB_VENDOR_SUBCLASS, VK_USB_VENDOR_PROTOCOL, STRID_VENDOR,
 
     /* Endpoint 2 Bulk OUT (64B Full-Speed) */
     7, TUSB_DESC_ENDPOINT, EPNUM_VENDOR_OUT, TUSB_XFER_BULK,
-    (uint8_t)(VK_USB_VENDOR_EP_SIZE & 0xFFu), (uint8_t)((VK_USB_VENDOR_EP_SIZE >> 8) & 0xFFu), 0,
-
-    /* Endpoint 2 Bulk IN (64B Full-Speed) */
-    7, TUSB_DESC_ENDPOINT, EPNUM_VENDOR_IN, TUSB_XFER_BULK,
     (uint8_t)(VK_USB_VENDOR_EP_SIZE & 0xFFu), (uint8_t)((VK_USB_VENDOR_EP_SIZE >> 8) & 0xFFu), 0,
 
     /* Interface 2: FIDO2 CTAPHID (EP3 OUT + EP3 IN, 64B Interrupt, 5ms polling) */
@@ -149,8 +150,8 @@ static const uint8_t s_config_desc[] = {
                              VK_CTAPHID_PKT_SIZE, 5),
 
 #ifdef CONFIG_VAULTKEY_CCID
-    /* Interface 3: CCID smart card (EP4 OUT + EP4 IN, 64B Bulk) */
-    VK_CCID_DESCRIPTOR(ITF_NUM_CCID, STRID_CCID, EPNUM_CCID_OUT, EPNUM_CCID_IN),
+    /* Interface 3: CCID smart card (EP4 OUT + EP4 IN, 64B Bulk; EP2 IN, 8B Interrupt) */
+    VK_CCID_DESCRIPTOR(ITF_NUM_CCID, STRID_CCID, EPNUM_CCID_OUT, EPNUM_CCID_IN, EPNUM_CCID_INT),
 #endif
 };
 _Static_assert(sizeof(s_config_desc) == VK_CONFIG_TOTAL_LEN, "USB configuration descriptor length mismatch");
@@ -220,11 +221,28 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t bufsize)
     }
 }
 
+/* The phone reads replies here (runs in the TinyUSB task) */
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req)
+{
+    static uint8_t answer[VENDOR_READ_MAX];     /* Sent after this function returns */
+    if (req->bmRequestType_bit.direction != TUSB_DIR_IN || req->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR ||
+        req->bmRequestType_bit.recipient != TUSB_REQ_RCPT_INTERFACE || req->bRequest != VENDOR_REQ_READ ||
+        req->wIndex != ITF_NUM_VENDOR || req->wValue > 1 || req->wLength < VK_USB_REPLY_PREFIX_LEN) {
+        return false;
+    }
+    if (stage != CONTROL_STAGE_SETUP) {
+        return true;
+    }
+    size_t cap = req->wLength < sizeof(answer) ? req->wLength : sizeof(answer);
+    return tud_control_xfer(rhport, req, answer, (uint16_t)vk_usb_reply_read(answer, cap, req->wValue == 1));
+}
+
 static void vk_usb_event_cb(tinyusb_event_t *event, void *arg)
 {
     (void)arg;
     switch (event->id) {
     case TINYUSB_EVENT_ATTACHED:
+        vk_usb_reply_clear();
         s_usb_mounted = true;
         ESP_LOGI(TAG, "USB composite attached/mounted");
         if (s_conn_cb) {
@@ -232,6 +250,7 @@ static void vk_usb_event_cb(tinyusb_event_t *event, void *arg)
         }
         break;
     case TINYUSB_EVENT_DETACHED:
+        vk_usb_reply_clear();
         s_usb_mounted = false;
         ESP_LOGI(TAG, "USB detached");
         if (s_conn_cb) {
@@ -284,15 +303,9 @@ esp_err_t vk_usb_vendor_send(const uint8_t *data, size_t len)
         if (!tud_mounted()) {
             return ESP_ERR_INVALID_STATE;
         }
-        uint32_t avail = tud_vendor_n_write_available(0);
-        if (avail > 0) {
-            uint32_t chunk = (uint32_t)(len - sent);
-            if (chunk > avail) {
-                chunk = avail;
-            }
-            uint32_t w = tud_vendor_n_write(0, data + sent, chunk);
-            tud_vendor_n_write_flush(0);
-            sent += w;
+        size_t taken = vk_usb_reply_write(data + sent, len - sent);
+        if (taken > 0) {
+            sent += taken;
             waited_ms = 0;
         } else {
             if (waited_ms >= 2000) {

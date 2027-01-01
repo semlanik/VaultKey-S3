@@ -63,7 +63,7 @@ static size_t finish(vk_ccid_proto_t *p, uint8_t type, size_t data_len,
                      uint8_t cmd_status, uint8_t error, uint8_t specific)
 {
     uint8_t slot = p->rx[5];
-    uint8_t icc = (slot != 0) ? ICC_ABSENT : (p->powered ? ICC_ACTIVE : ICC_INACTIVE);
+    uint8_t icc = (slot != 0 || !p->present) ? ICC_ABSENT : (p->powered ? ICC_ACTIVE : ICC_INACTIVE);
     p->tx[0] = type;
     p->tx[1] = (uint8_t)(data_len & 0xFFu);
     p->tx[2] = (uint8_t)((data_len >> 8) & 0xFFu);
@@ -102,6 +102,7 @@ void vk_ccid_proto_init(vk_ccid_proto_t *p, vk_ccid_apdu_cb_t apdu_cb, vk_ccid_c
     memset(p, 0, sizeof(*p));
     p->apdu_cb = apdu_cb;
     p->reset_cb = reset_cb;
+    p->present = true;
 }
 
 void vk_ccid_proto_bus_reset(vk_ccid_proto_t *p)
@@ -109,6 +110,25 @@ void vk_ccid_proto_bus_reset(vk_ccid_proto_t *p)
     p->rx_len = 0;
     p->rx_total = 0;
     card_power(p, false);
+}
+
+void vk_ccid_proto_set_present(vk_ccid_proto_t *p, bool present)
+{
+    if (!present && p->powered) {
+        card_power(p, false);
+    }
+    p->present = present;
+}
+
+size_t vk_ccid_proto_fail_absent(vk_ccid_proto_t *p)
+{
+    memset(p->tx + 1, 0, 4);        /* dwLength */
+    bool needs_card = p->tx[0] == RDR_DATA_BLOCK;   /* Asking for the slot status works without a card */
+    p->tx[7] = needs_card ? CMD_FAILED | ICC_ABSENT : ICC_ABSENT;
+    p->tx[8] = needs_card ? ERR_ICC_MUTE : 0;
+    p->tx[9] = 0;
+    memset(p->tx + VK_CCID_HDR_LEN, 0, sizeof(p->tx) - VK_CCID_HDR_LEN);
+    return VK_CCID_HDR_LEN;
 }
 
 bool vk_ccid_proto_feed(vk_ccid_proto_t *p, const uint8_t *pkt, size_t len)
@@ -154,6 +174,10 @@ size_t vk_ccid_proto_process(vk_ccid_proto_t *p)
     }
     if (p->rx[5] != 0) {
         return finish(p, type, 0, CMD_FAILED, ERR_BAD_SLOT, 0);
+    }
+
+    if (!p->present && (cmd == PC_ICC_POWER_ON || cmd == PC_XFR_BLOCK)) {
+        return finish(p, type, 0, CMD_FAILED, ERR_ICC_MUTE, 0);
     }
 
     switch (cmd) {

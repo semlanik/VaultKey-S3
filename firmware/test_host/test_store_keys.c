@@ -142,7 +142,8 @@ static void test_delete(void) {
     CHECK(vk_piv_store_put_cert(SHIM_VEK, 0x9a, cert, sizeof(cert)) == VK_PIV_OK);
     CHECK(vk_piv_store_put_cert(SHIM_VEK, 0x9c, cert, sizeof(cert)) == VK_PIV_OK); login();
     CHECK(vk_piv_store_delete(SHIM_VEK, 0x9a, true, false) == VK_PIV_OK);
-    CHECK(ops->read_cert(0x9a, out, sizeof(out), &len) == VK_PIV_OK); CHECK(sign32(0x9a, out, &len) == VK_PIV_NOT_FOUND);
+    CHECK(ops->read_cert(0x9a, out, sizeof(out), &len) == VK_PIV_OK); CHECK(sign32(0x9a, out, &len) == VK_PIV_NOT_READY);
+    login(); CHECK(sign32(0x9a, out, &len) == VK_PIV_NOT_FOUND);
     CHECK(vk_piv_store_delete(SHIM_VEK, 0x9c, false, true) == VK_PIV_OK); CHECK(pubkey(0x9c, out) == 65);
     CHECK(ops->read_cert(0x9c, out, sizeof(out), &len) == VK_PIV_NOT_FOUND);
     CHECK(vk_piv_store_delete(SHIM_VEK, 0x9c, false, false) == VK_PIV_BAD_ARG);

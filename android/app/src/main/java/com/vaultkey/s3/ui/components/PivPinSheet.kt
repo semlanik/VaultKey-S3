@@ -34,7 +34,9 @@ enum class PivPinSheetMode(val title: String, internal val description: String? 
     RESET(
         "Erase PIV",
         "Deletes all three keys, their certificates, the PIN and the PUK. Mail and files encrypted with these keys " +
-            "can no longer be read. Your logins and passkeys stay. Press BOOT on the dongle to confirm."
+            "can no longer be read. Your logins and passkeys stay.\n\nA computer that uses this card sees it being removed. " +
+            "Windows may lock or sign you out, and you can no longer sign in with this card.\n\n" +
+            "Press BOOT on the dongle to confirm."
     )
 }
 

@@ -25,6 +25,8 @@ void vk_ux_set_led_state(vk_led_state_t state);
 void vk_ux_refresh_status_led(bool transport_connected, int lock_state);
 void vk_ux_wink(void);
 bool vk_ux_wait_for_touch(uint32_t timeout_ms);
+/* A BOOT wait is active, so another one would be refused */
+bool vk_ux_touch_busy(void);
 bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       bool fido_cyan_led,
                                       volatile bool *cancel_flag,

@@ -28,6 +28,11 @@ typedef struct {
 const vk_piv_ops_t *vk_piv_store_ops(void);
 
 esp_err_t vk_piv_store_init(void);
+/*
+ * Called after the app set up, changed or erased the card, so that the reader can show it to the PC. Runs in the task that made the
+ * change, without the store mutex. Not called for changes that the PC makes. Set it before the first change.
+ */
+void vk_piv_store_set_changed_cb(void (*cb)(void));
 /* Ends the PC session: new session epoch, PIV_KEY zeroized, touch wait cancelled. Never blocks on crypto or touch. */
 void vk_piv_store_lock(void);
 /* Discards the result of a running key generation and aborts it. */

@@ -126,6 +126,12 @@ void vk_piv_load_slots_locked(void)
         struct stat sb;
         vk_piv_slot_path(path, VK_PIV_CERT_PATH_FMT, SLOTS[i]);
         if (stat(path, &sb) == 0 && sb.st_size > 0 && sb.st_size <= (long)VK_PIV_CERT_MAX) {
+            static uint8_t der[VK_PIV_CERT_MAX];
+            int n = vk_piv_read_file(path, der, sizeof(der));
+            memset(s->cert_hash, 0, sizeof(s->cert_hash));      /* An unreadable certificate still has a fixed hash */
+            if (n > 0) {
+                (void)vk_crypto_sha256(der, (size_t)n, s->cert_hash);
+            }
             s->info.has_cert = true;
             s->info.cert_len = (uint16_t)sb.st_size;
         }
@@ -385,17 +391,23 @@ vk_piv_res_t vk_piv_store_put_cert(const uint8_t vek[VK_VEK_LEN], uint8_t slot, 
         return r;
     }
     char path[VK_PIV_PATH_MAX];
+    uint8_t hash[32];
     vk_piv_slot_path(path, VK_PIV_CERT_PATH_FMT, slot);
     if (!vk_piv_store_has_space()) {
         r = VK_PIV_NO_SPACE;
-    } else if (vk_piv_write_file(path, der, len, NULL, 0, NULL, 0)) {
-        vk_piv_slot_info_t *info = &st.slots[vk_piv_slot_index(slot)].info;
-        info->has_cert = true;
-        info->cert_len = (uint16_t)len;
+    } else if (vk_crypto_sha256(der, len, hash) == ESP_OK && vk_piv_write_file(path, der, len, NULL, 0, NULL, 0)) {
+        vk_piv_slot_state_t *s = &st.slots[vk_piv_slot_index(slot)];
+        s->info.has_cert = true;
+        s->info.cert_len = (uint16_t)len;
+        memcpy(s->cert_hash, hash, sizeof(hash));
+        vk_piv_card_changed_locked();
     } else {
         r = VK_PIV_FAIL;
     }
     vk_piv_leave();
+    if (r == VK_PIV_OK) {
+        vk_piv_report_change();
+    }
     return r;
 }
 
@@ -415,6 +427,8 @@ vk_piv_res_t vk_piv_store_delete(const uint8_t vek[VK_VEK_LEN], uint8_t slot, bo
     if (cert) {
         erase_cert_locked(i);
     }
+    vk_piv_card_changed_locked();
     vk_piv_leave();
+    vk_piv_report_change();
     return VK_PIV_OK;
 }

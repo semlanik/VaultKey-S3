@@ -57,8 +57,14 @@ static void job_task(void *arg)
     xSemaphoreTake(st.mutex, portMAX_DELAY);
     ok = ok && p.epoch == st.job_epoch && vk_piv_unwrap_vek_locked(vek, key) == VK_PIV_OK &&
          vk_piv_save_key_locked(key, slot, alg, touch, priv, pub);
+    if (ok) {
+        vk_piv_card_changed_locked();
+    }
     st.job = ok ? VK_PIV_JOB_DONE : VK_PIV_JOB_FAILED;
     xSemaphoreGive(st.mutex);
+    if (ok) {
+        vk_piv_report_change();
+    }
 
     vk_crypto_zeroize(priv, sizeof(priv));
     vk_crypto_zeroize(vek, sizeof(vek));

@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * USB CCID 1.1 bulk message layer (one slot, one always-present virtual card).
+ * USB CCID 1.1 bulk message layer (one slot, one virtual card).
  * Pure C with no ESP-IDF/TinyUSB dependencies so it can be unit-tested on the host
  * (see firmware/test_host).
  */
@@ -27,6 +27,7 @@ typedef void (*vk_ccid_card_reset_cb_t)(void);
 typedef struct {
     vk_ccid_apdu_cb_t apdu_cb;
     vk_ccid_card_reset_cb_t reset_cb;
+    bool present;
     bool powered;
     size_t rx_len;      /* Bytes stored in rx (never above VK_CCID_MAX_MSG) */
     size_t rx_total;    /* Bytes received for this message, including discarded ones */
@@ -37,6 +38,10 @@ typedef struct {
 void vk_ccid_proto_init(vk_ccid_proto_t *p, vk_ccid_apdu_cb_t apdu_cb, vk_ccid_card_reset_cb_t reset_cb);
 /* USB (re)configuration: unpower the card and drop any partial message. */
 void vk_ccid_proto_bus_reset(vk_ccid_proto_t *p);
+/* Puts the card in the slot or takes it out. A card that leaves loses power. Present after init. */
+void vk_ccid_proto_set_present(vk_ccid_proto_t *p, bool present);
+/* Replaces the finished reply in p->tx: the card left while the command ran. Wipes its data; returns VK_CCID_HDR_LEN. */
+size_t vk_ccid_proto_fail_absent(vk_ccid_proto_t *p);
 /* Feeds one bulk OUT packet. Returns true when a message is ready for vk_ccid_proto_process(). */
 bool vk_ccid_proto_feed(vk_ccid_proto_t *p, const uint8_t *pkt, size_t len);
 /* Handles the pending message; returns the length of the reply in p->tx (0 = nothing to send). */

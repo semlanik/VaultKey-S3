@@ -28,7 +28,7 @@ static volatile bool s_touch_fido_style = false;
 static volatile int64_t s_wink_until_us = 0;
 static EventGroupHandle_t s_touch_eg = NULL;
 static vk_ux_long_press_cb_t s_long_press_cb = NULL;
-static atomic_flag s_touch_busy = ATOMIC_FLAG_INIT;
+static atomic_bool s_touch_busy;
 
 #ifdef CONFIG_VAULTKEY_LED_TYPE_WS2812
 static led_strip_handle_t s_strip = NULL;
@@ -239,13 +239,18 @@ bool vk_ux_wait_for_touch(uint32_t timeout_ms)
     return vk_ux_wait_for_touch_cancellable(timeout_ms, false, NULL, NULL, NULL);
 }
 
+bool vk_ux_touch_busy(void)
+{
+    return atomic_load(&s_touch_busy);
+}
+
 bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       bool fido_cyan_led,
                                       volatile bool *cancel_flag,
                                       vk_ux_keepalive_cb_t keepalive_cb,
                                       void *keepalive_ctx)
 {
-    if (atomic_flag_test_and_set(&s_touch_busy)) {
+    if (atomic_exchange(&s_touch_busy, true)) {
         ESP_LOGW(TAG, "Touch request rejected: another wait is active");
         return false;
     }
@@ -287,6 +292,6 @@ bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
 
     s_touch_pending = false;
     s_touch_fido_style = false;
-    atomic_flag_clear(&s_touch_busy);
+    atomic_store(&s_touch_busy, false);
     return touched;
 }

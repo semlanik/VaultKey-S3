@@ -84,6 +84,9 @@ void app_main(void)
     ESP_ERROR_CHECK(vk_ctaphid_init());
 #ifdef CONFIG_VAULTKEY_CCID
     ESP_ERROR_CHECK(vk_ccid_init());
+#ifdef CONFIG_VAULTKEY_PIV
+    vk_piv_store_set_changed_cb(vk_ccid_card_changed);
+#endif
 #endif
     ESP_ERROR_CHECK(vk_usb_init(on_usb_rx, on_usb_conn));
     ESP_ERROR_CHECK(vk_ble_init(on_ble_rx, on_ble_conn));

@@ -2,6 +2,7 @@ set(ccid_srcs)
 if(CONFIG_VAULTKEY_CCID)
     set(ccid_srcs
         "src/vk_ccid_proto.c"
+        "src/vk_ccid_slot.c"
         "src/vk_ccid.c"
         "src/vk_apdu.c"
     )
@@ -30,6 +31,7 @@ idf_component_register(
         "src/vk_totp.c"
         "src/vk_hid_keyboard.c"
         "src/vk_usb.c"
+        "src/vk_usb_reply.c"
         "src/vk_cbor.c"
         "src/vk_fido_store.c"
         "src/vk_ctap2.c"

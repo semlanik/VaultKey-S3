@@ -62,6 +62,7 @@ typedef struct __attribute__((packed)) {
 typedef struct {
     vk_piv_slot_info_t info;
     uint32_t generation;        /* Changes whenever the key does */
+    uint8_t cert_hash[32];      /* SHA-256, valid while info.has_cert */
     uint8_t pub[VK_PIV_PUB_MAX];
     uint16_t pub_len;
 } vk_piv_slot_state_t;
@@ -74,6 +75,8 @@ typedef struct {
     bool configured;
     vk_piv_meta_t meta;
     uint32_t meta_generation;
+    uint32_t wrap_generation[VK_PIV_WRAP_COUNT];    /* Changes whenever that PIN or PUK does */
+    uint32_t card_generation;   /* Changes whenever the app changes the card */
     uint8_t retries[VK_PIV_WRAP_COUNT];     /* [PIN] and [PUK] */
 
     uint32_t session;           /* 0 = PIN not verified */
@@ -97,8 +100,13 @@ extern vk_piv_store_t vk_piv_st;
 bool vk_piv_enter(void);
 void vk_piv_leave(void);
 
+/* Tells the reader about a change. Not with the mutex: the TinyUSB task takes it too. */
+void vk_piv_report_change(void);
+
 /* The functions below need the mutex. */
 void vk_piv_end_session_locked(void);
+/* The app changed the card: PC operations in progress must not finish. Call vk_piv_report_change() after vk_piv_leave(). */
+void vk_piv_card_changed_locked(void);
 void vk_piv_touch_activity_locked(void);
 /* PIV_KEY through the VEK wrap. NOT_READY when not configured, DENIED when the VEK does not fit. */
 vk_piv_res_t vk_piv_unwrap_vek_locked(const uint8_t vek[VK_VEK_LEN], uint8_t key[VK_PIV_KEY_LEN]);

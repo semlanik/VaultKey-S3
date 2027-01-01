@@ -117,6 +117,16 @@ class PivSheetsTest {
         assertEquals(1, dismissed)
     }
 
+    @Test fun erasingWarnsAboutTheComputer() {
+        compose.setContent {
+            PivPinSheet(
+                mode = PivPinSheetMode.RESET, isBusy = false, waitingForBoot = false, errorText = null,
+                onSubmit = { _, _, _ -> }, onDismiss = {}
+            )
+        }
+        compose.onNodeWithText("Windows may lock or sign you out", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun setupNeedsMatchingAsciiPinAndPuk() {
         var sent: List<String>? = null
         compose.setContent {

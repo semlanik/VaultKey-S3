@@ -20,6 +20,7 @@ VaultKey-S3 is designed so secrets stay encrypted on the ESP32-S3 dongle and are
 - **PIV Smart Card (optional, not in the default firmware build):**
   - Private keys are generated on the dongle and cannot be exported, also not in a `.vkbk` backup. They are encrypted with `AES-256-GCM` under a random 256-bit `PIV_KEY`, which is wrapped separately by `VEK`, the PIN and the PUK (`PBKDF2-HMAC-SHA256`, 100,000 iterations, for the last two).
   - A PC can use the keys with the PIN, also while the vault is locked, but cannot create, replace or delete them. That needs the app with an unlocked vault, plus a `BOOT` press to create, delete or sign.
+  - Every change in the app ends the PC's card session and removes the card from the virtual reader, so that Windows can apply its smart card removal policy. Holding `BOOT` for 3 seconds ends the card session, but does not remove the card.
   - Slot `9C` allows one signature per PIN entry. A key can also require a `BOOT` press for every use.
   - PIN (5) and PUK (3) tries are counted down in NVS before each comparison. When both are used up, the app can set a new PIN with the Master Password.
 - **Brute-Force Protection & Non-Destructive Lockout:**

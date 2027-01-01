@@ -11,6 +11,8 @@ SUITES := $(patsubst test_%.c,%,$(wildcard test_*.c))
 # Sources under test, by suite name
 SRCS_ccid_proto := $(SRC)/vk_ccid_proto.c
 SRCS_ccid_wtx   := $(SRC)/vk_ccid_proto.c
+SRCS_ccid_slot  := $(SRC)/vk_ccid_slot.c
+SRCS_usb_reply  := $(SRC)/vk_usb_reply.c
 SRCS_apdu_parse := $(SRC)/vk_apdu.c
 SRCS_apdu_layer := $(SRC)/vk_apdu.c
 SRCS_piv_util   := $(SRC)/vk_piv_util.c
@@ -24,6 +26,7 @@ STORE           := $(SRC)/vk_piv_store.c $(SRC)/vk_piv_store_keys.c $(SRC)/vk_pi
 SRCS_store_pin     := $(STORE)
 SRCS_store_keys    := $(STORE)
 SRCS_store_session := $(STORE)
+SRCS_store_card    := $(STORE)
 
 HEADERS := $(wildcard ../main/include/*.h shim/*.h shim/freertos/*.h *.h)
 
